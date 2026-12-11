@@ -2518,4 +2518,132 @@ mod tests {
         }
         assert!(core.ui.get_session(&ping2_sid).is_some());
     }
+
+    #[tokio::test]
+    async fn owner_commands_with_false_out_flag_still_delete_command_without_reply() {
+        let storage = Storage::open_in_memory().unwrap();
+        let tg = Arc::new(MemoryTelegramGateway::new(true));
+        let core = XiksCore::boot(
+            storage,
+            CoreInfo {
+                owner_id: 777,
+                inline_bot_username: Some("xiks_bot".into()),
+                ..Default::default()
+            },
+            tg.clone(),
+        )
+        .unwrap();
+        register_builtin_modules(&core.registry).await.unwrap();
+        core.security
+            .set_user_level(99, xiks_types::SecurityLevel::Sudo, "friend")
+            .unwrap();
+
+        // 1. Saved Messages (`chat_id == owner_id`) where MTProto update carried `out = false`.
+        let mark = tg.calls.lock().unwrap().len();
+        core.dispatcher
+            .dispatch_message(IncomingMessage {
+                chat_id: 777,
+                chat_kind: ChatKind::Private,
+                chat_title: None,
+                message_id: 11,
+                sender_id: None,
+                sender_name: None,
+                sender_username: None,
+                is_outgoing: false,
+                text: ".ping".into(),
+                reply_to_msg_id: None,
+                timestamp: 1,
+            })
+            .await
+            .unwrap();
+        {
+            let calls = tg.calls.lock().unwrap();
+            let recent = &calls[mark..];
+            assert!(recent.iter().any(|c| matches!(
+                c,
+                RecordedTelegramCall::SendInline {
+                    chat_id: 777,
+                    reply_to: None,
+                    ..
+                }
+            )));
+            assert!(recent.iter().any(|c| matches!(
+                c,
+                RecordedTelegramCall::Delete { chat_id: 777, message_ids }
+                    if message_ids.contains(&11)
+            )));
+        }
+
+        // 2. Supergroup where `sender_id == owner_id` even if MTProto update carried `out = false`.
+        let mark = tg.calls.lock().unwrap().len();
+        core.dispatcher
+            .dispatch_message(IncomingMessage {
+                chat_id: -100555,
+                chat_kind: ChatKind::Supergroup,
+                chat_title: Some("Group".into()),
+                message_id: 22,
+                sender_id: Some(777),
+                sender_name: Some("Owner".into()),
+                sender_username: None,
+                is_outgoing: false,
+                text: ".help".into(),
+                reply_to_msg_id: None,
+                timestamp: 2,
+            })
+            .await
+            .unwrap();
+        {
+            let calls = tg.calls.lock().unwrap();
+            let recent = &calls[mark..];
+            assert!(recent.iter().any(|c| matches!(
+                c,
+                RecordedTelegramCall::SendInline {
+                    chat_id: -100555,
+                    reply_to: None,
+                    ..
+                }
+            )));
+            assert!(recent.iter().any(|c| matches!(
+                c,
+                RecordedTelegramCall::Delete { chat_id: -100555, message_ids }
+                    if message_ids.contains(&22)
+            )));
+        }
+
+        // 3. Friend (sudo) running `.ping` still gets a reply and their message is not deleted.
+        let mark = tg.calls.lock().unwrap().len();
+        core.dispatcher
+            .dispatch_message(IncomingMessage {
+                chat_id: -100999,
+                chat_kind: ChatKind::Supergroup,
+                chat_title: Some("Friend Group".into()),
+                message_id: 33,
+                sender_id: Some(99),
+                sender_name: Some("Friend".into()),
+                sender_username: None,
+                is_outgoing: false,
+                text: ".ping".into(),
+                reply_to_msg_id: None,
+                timestamp: 3,
+            })
+            .await
+            .unwrap();
+        {
+            let calls = tg.calls.lock().unwrap();
+            let recent = &calls[mark..];
+            assert!(recent.iter().any(|c| matches!(
+                c,
+                RecordedTelegramCall::SendInline {
+                    chat_id: -100999,
+                    reply_to: Some(33),
+                    ..
+                }
+            )));
+            assert!(
+                !recent
+                    .iter()
+                    .any(|c| matches!(c, RecordedTelegramCall::Delete { .. }))
+            );
+        }
+    }
 }

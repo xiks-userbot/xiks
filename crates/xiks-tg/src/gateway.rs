@@ -34,6 +34,7 @@ pub struct GrammersGateway {
     user_client: Client,
     user_session: Arc<RusqliteSession>,
     bot_client: Option<Client>,
+    owner_id: i64,
     handles: RwLock<CallbackHandles>,
     peer_refs: RwLock<HashMap<i64, PeerRef>>,
     bot_peer_cache: Mutex<Option<(String, PeerRef)>>,
@@ -45,16 +46,22 @@ impl GrammersGateway {
         user_client: Client,
         user_session: Arc<RusqliteSession>,
         bot_client: Option<Client>,
+        owner_id: i64,
     ) -> Self {
         Self {
             user_client,
             user_session,
             bot_client,
+            owner_id,
             handles: RwLock::new(CallbackHandles::default()),
             peer_refs: RwLock::new(HashMap::new()),
             bot_peer_cache: Mutex::new(None),
             seq: AtomicU64::new(1),
         }
+    }
+
+    pub fn owner_id(&self) -> i64 {
+        self.owner_id
     }
 
     pub fn cache_peer_ref(&self, chat_id: i64, pref: PeerRef) {
@@ -470,7 +477,7 @@ impl TelegramGateway for GrammersGateway {
             .map_err(|e| CoreError::Telegram(e.to_string()))?;
         Ok(raw
             .into_iter()
-            .map(|opt| opt.as_ref().map(to_xiks_message))
+            .map(|opt| opt.as_ref().map(|m| to_xiks_message(m, self.owner_id)))
             .collect())
     }
 
@@ -492,7 +499,7 @@ impl TelegramGateway for GrammersGateway {
             .await
             .map_err(|e| CoreError::Telegram(e.to_string()))?
         {
-            out.push(to_xiks_message(&msg));
+            out.push(to_xiks_message(&msg, self.owner_id));
         }
         Ok(out)
     }

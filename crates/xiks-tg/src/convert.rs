@@ -200,16 +200,23 @@ pub fn peer_to_info(peer: &Peer) -> PeerInfo {
     }
 }
 
-pub fn to_xiks_message(msg: &Message) -> IncomingMessage {
+pub fn to_xiks_message(msg: &Message, owner_id: i64) -> IncomingMessage {
     let peer_id = msg.peer_id();
     let chat_id = peer_id.bot_api_dialog_id().unwrap_or(0);
     let peer = msg.peer();
+    let chat_kind = peer_to_chat_kind(peer, peer_id);
     let sender = msg.sender();
-    let sender_id = msg.sender_id().and_then(|id| id.bot_api_dialog_id());
+    let sender_id = msg.sender_id().and_then(|id| {
+        if id == PeerId::self_user() {
+            (owner_id != 0).then_some(owner_id)
+        } else {
+            id.bot_api_dialog_id()
+        }
+    });
 
-    IncomingMessage {
+    let mut out = IncomingMessage {
         chat_id,
-        chat_kind: peer_to_chat_kind(peer, peer_id),
+        chat_kind,
         chat_title: peer.and_then(|p| p.name()).map(str::to_string),
         message_id: msg.id(),
         sender_id,
@@ -219,7 +226,9 @@ pub fn to_xiks_message(msg: &Message) -> IncomingMessage {
         text: msg.text().to_string(),
         reply_to_msg_id: msg.reply_to_message_id(),
         timestamp: msg.date().as_second(),
-    }
+    };
+    out.normalize_owner(owner_id);
+    out
 }
 
 fn extract_update_msg_id(upd: &tl::enums::Update) -> Option<i32> {

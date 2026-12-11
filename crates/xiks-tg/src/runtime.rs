@@ -135,6 +135,7 @@ impl ConnectedTelegram {
             user_client.clone(),
             user_session,
             bot_client.clone(),
+            owner_id,
         ));
         for (did, pref) in initial_peer_refs {
             gateway.cache_peer_ref(did, pref);
@@ -174,7 +175,7 @@ impl ConnectedTelegram {
                 match user_stream.next().await {
                     Ok(Update::NewMessage(msg)) | Ok(Update::MessageEdited(msg)) => {
                         gw_user.remember_message_peers(&msg).await;
-                        let incoming = to_xiks_message(&msg);
+                        let incoming = to_xiks_message(&msg, gw_user.owner_id());
                         let disp = Arc::clone(&disp_user);
                         tokio::spawn(async move {
                             if let Err(err) = disp.dispatch_message(incoming).await {

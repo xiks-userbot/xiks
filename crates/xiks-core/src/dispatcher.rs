@@ -35,7 +35,11 @@ impl Dispatcher {
         }
     }
 
-    pub async fn dispatch_message(&self, msg: IncomingMessage) -> Result<()> {
+    pub async fn dispatch_message(&self, mut msg: IncomingMessage) -> Result<()> {
+        // Normalize owner messages (e.g. Saved Messages or multi-device updates where MTProto `out` is false)
+        // so owner commands delete/replace cleanly instead of drawing inline replies to themselves.
+        msg.normalize_owner(self.config.core_info().owner_id);
+
         // 1. Check if this message answers an interactive config prompt.
         if let Some(sender_id) = msg.sender_id
             && let Some(prompt) = self.ui.take_pending_prompt(msg.chat_id, sender_id)

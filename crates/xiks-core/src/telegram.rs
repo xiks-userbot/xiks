@@ -138,6 +138,7 @@ pub enum RecordedTelegramCall {
     },
     SendInline {
         chat_id: i64,
+        reply_to: Option<i32>,
         bot_username: String,
         token: String,
     },
@@ -275,7 +276,7 @@ impl TelegramGateway for MemoryTelegramGateway {
     async fn send_inline_view(
         &self,
         chat_id: i64,
-        _reply_to: Option<i32>,
+        reply_to: Option<i32>,
         bot_username: &str,
         inline_query_token: &str,
     ) -> Result<Option<SentMessage>> {
@@ -287,6 +288,7 @@ impl TelegramGateway for MemoryTelegramGateway {
             .expect("calls")
             .push(RecordedTelegramCall::SendInline {
                 chat_id,
+                reply_to,
                 bot_username: bot_username.to_string(),
                 token: inline_query_token.to_string(),
             });

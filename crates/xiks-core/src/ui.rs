@@ -195,11 +195,13 @@ impl UiEngine {
                             to_delete.push(prev_mid);
                         }
                     }
-                    if !to_delete.is_empty() {
-                        let _ = self
+                    if !to_delete.is_empty()
+                        && let Err(err) = self
                             .telegram
                             .delete_messages(chat_id, &to_delete, true)
-                            .await;
+                            .await
+                    {
+                        tracing::warn!(chat_id, ?to_delete, error = %err, "failed to delete command/previous UI messages");
                     }
                     return Ok(session_id);
                 }

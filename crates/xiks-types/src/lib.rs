@@ -352,4 +352,48 @@ mod tests {
         assert_eq!(cmd_sup, CommandAccessPolicy::Sudo);
         assert_eq!(cmd_tr, CommandAccessPolicy::Sudo);
     }
+
+    #[test]
+    fn normalize_owner_promotes_saved_messages_and_owner_sender() {
+        // Saved Messages with raw `out = false` and `sender_id = None`
+        let mut saved = IncomingMessage {
+            chat_id: 42,
+            chat_kind: ChatKind::Private,
+            chat_title: None,
+            message_id: 10,
+            sender_id: None,
+            sender_name: None,
+            sender_username: None,
+            is_outgoing: false,
+            text: ".ping".into(),
+            reply_to_msg_id: None,
+            timestamp: 1,
+        };
+        saved.normalize_owner(42);
+        assert!(saved.is_outgoing);
+        assert_eq!(saved.sender_id, Some(42));
+
+        // Group message where `sender_id == owner_id` even if raw `out = false`
+        let mut grp = IncomingMessage {
+            chat_id: -100123,
+            chat_kind: ChatKind::Supergroup,
+            sender_id: Some(42),
+            is_outgoing: false,
+            ..saved.clone()
+        };
+        grp.normalize_owner(42);
+        assert!(grp.is_outgoing);
+
+        // Friend message in a group must remain non-outgoing
+        let mut friend = IncomingMessage {
+            chat_id: -100123,
+            chat_kind: ChatKind::Supergroup,
+            sender_id: Some(99),
+            is_outgoing: false,
+            ..saved
+        };
+        friend.normalize_owner(42);
+        assert!(!friend.is_outgoing);
+        assert_eq!(friend.sender_id, Some(99));
+    }
 }

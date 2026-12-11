@@ -28,6 +28,25 @@ pub struct IncomingMessage {
     pub timestamp: i64,
 }
 
+impl IncomingMessage {
+    /// Normalize `sender_id` and `is_outgoing` using `owner_id`:
+    /// promotes Saved Messages (`Private` self-chat) and sync updates where MTProto reports
+    /// `out = false` even though `sender_id == Some(owner_id)`, and populates `sender_id`
+    /// when outgoing DMs omit it.
+    pub fn normalize_owner(&mut self, owner_id: i64) {
+        if owner_id == 0 {
+            return;
+        }
+        let is_saved_messages = self.chat_kind == ChatKind::Private && self.chat_id == owner_id;
+        if !self.is_outgoing && (self.sender_id == Some(owner_id) || is_saved_messages) {
+            self.is_outgoing = true;
+        }
+        if self.is_outgoing && self.sender_id.is_none() {
+            self.sender_id = Some(owner_id);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandInvocation {
     pub command: String,
