@@ -207,6 +207,11 @@ impl HostBridge {
         })
     }
 
+    pub fn storage(&self) -> Result<&Storage> {
+        self.require(Capability::HostControl)?;
+        Ok(&self.storage)
+    }
+
     pub fn storage_get_raw(&self, key: &str) -> Result<Option<String>> {
         self.require(Capability::Storage)?;
         self.storage.kv_get_raw(&self.module_id, key)
@@ -240,6 +245,20 @@ impl HostBridge {
         self.require(Capability::TelegramSend)?;
         self.telegram
             .send_message(chat_id, content, opts, None)
+            .await
+    }
+
+    pub async fn telegram_send_document(
+        &self,
+        chat_id: i64,
+        file_name: &str,
+        bytes: Vec<u8>,
+        caption: &RichText,
+        opts: SendOptions,
+    ) -> Result<SentMessage> {
+        self.require(Capability::TelegramSend)?;
+        self.telegram
+            .send_document(chat_id, file_name, bytes, caption, opts)
             .await
     }
 

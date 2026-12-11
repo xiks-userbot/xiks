@@ -5828,6 +5828,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "cargo_metadata",
+ "flate2",
  "gix",
  "regex",
  "reqwest 0.12.28",

@@ -162,6 +162,10 @@ fn default_data_dir() -> String {
     "data".into()
 }
 
+fn default_config_path() -> String {
+    "xiks.toml".into()
+}
+
 fn default_auto_clean_ui() -> bool {
     true
 }
@@ -184,6 +188,8 @@ pub struct CoreInfo {
     pub plugins_dir: String,
     #[serde(default = "default_data_dir")]
     pub data_dir: String,
+    #[serde(default = "default_config_path")]
+    pub config_path: String,
 }
 
 impl Default for CoreInfo {
@@ -200,6 +206,7 @@ impl Default for CoreInfo {
             auto_clean_ui: default_auto_clean_ui(),
             plugins_dir: default_plugins_dir(),
             data_dir: default_data_dir(),
+            config_path: default_config_path(),
         }
     }
 }

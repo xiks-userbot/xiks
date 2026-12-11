@@ -9,7 +9,7 @@
 - [`crates/xiks-wasm`](crates/xiks-wasm/src/lib.rs) — хост-рантайм WASM Component Model (`wasmtime` + `wasmtime-wasi` + `wit/xiks.wit`) с ограничением памяти и fuel.
 - [`crates/xiks-sdk`](crates/xiks-sdk/src/lib.rs) — автономный Rust SDK для написания WASM-плагинов под `wasm32-wasip2` (готов к публикации отдельно вместе с `xiks-types`).
 - [`crates/xiks-tg`](crates/xiks-tg/src/lib.rs) — двойной Telegram-клиент на `grammers-*` (User MTProto + Companion Inline Bot, кастомные эмодзи и цветные кнопки `KeyboardButtonStyle`).
-- [`crates/xiks-modules`](crates/xiks-modules/src/lib.rs) — встроенные модули (`.help`, `.cfg`, `.theme`, `.prefix`, `.lang`, `.mods`, `.loadmod` с поддержкой файлов/URL/реплаев и Git-исходников, `.repo`, `.pkg` с полями `file`/`src` в `xiks-repo.json`, `.sec`, `.sudo`, `.ping`, `.info`).
+- [`crates/xiks-modules`](crates/xiks-modules/src/lib.rs) — встроенные модули (`.help`, `.cfg`, `.theme`, `.prefix`, `.lang`, `.mods`, `.loadmod` с поддержкой файлов/URL/реплаев и Git-исходников, `.repo`, `.pkg` с полями `file`/`src` в `xiks-repo.json`, `.sec`, `.sudo`, `.backup`/`.restore`, `.ping`, `.info`).
 - [`crates/xiks-compat`](crates/xiks-compat/src/lib.rs) — внешний мост совместимости с Python-модулями **Hikka / FTG / GeekTG / Heroku / Dragon / Pyrogram** (`PythonPluginLoader`, `.pycompat`, управляемый `py_venv` с `# requires:` и [`xiks_worker.py`](crates/xiks-compat/python/xiks_worker.py)).
 - [`crates/xiks-cli`](crates/xiks-cli/src/main.rs) — бинарник `xiks` с интерактивной первичной настройкой.
 - [`examples/example-notes`](examples/example-notes/src/lib.rs) — пример WASM-плагина заметок на `xiks-sdk`.

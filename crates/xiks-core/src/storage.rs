@@ -1,19 +1,89 @@
 use crate::error::Result;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use xiks_types::{Capability, CapabilitySet, ModuleSourceKind, SecurityLevel};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModuleRecord {
     pub module_id: String,
     pub source_kind: ModuleSourceKind,
     pub location: String,
     pub enabled: bool,
     pub granted_caps: CapabilitySet,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KvEntryRecord {
+    pub module_id: String,
+    pub key: String,
+    pub value_json: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConfigEntryRecord {
+    pub module_id: String,
+    pub key: String,
+    pub value_json: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoreSettingRecord {
+    pub key: String,
+    pub value_json: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecurityUserRecord {
+    pub user_id: i64,
+    pub level: SecurityLevel,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TargetedRuleRecord {
+    pub scope_key: String,
+    pub level: SecurityLevel,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageSnapshot {
+    #[serde(default)]
+    pub core_settings: Vec<CoreSettingRecord>,
+    #[serde(default)]
+    pub module_configs: Vec<ConfigEntryRecord>,
+    #[serde(default)]
+    pub kv_store: Vec<KvEntryRecord>,
+    #[serde(default)]
+    pub security_users: Vec<SecurityUserRecord>,
+    #[serde(default)]
+    pub targeted_rules: Vec<TargetedRuleRecord>,
+    #[serde(default)]
+    pub installed_modules: Vec<ModuleRecord>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RestoreParts {
+    pub core_settings: bool,
+    pub module_configs: bool,
+    pub kv_store: bool,
+    pub security: bool,
+    pub installed_modules: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoreStats {
+    pub core_settings: usize,
+    pub module_configs: usize,
+    pub kv_entries: usize,
+    pub security_users: usize,
+    pub targeted_rules: usize,
+    pub modules: usize,
 }
 
 /// Thread-safe SQLite persistence layer for module KV data, configs, security rules, and registry.
@@ -383,5 +453,189 @@ impl Storage {
             params![module_id],
         )?;
         Ok(rows > 0)
+    }
+
+    pub fn export_snapshot(&self) -> Result<StorageSnapshot> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+
+        let mut core_settings = Vec::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT key, value_json FROM core_settings ORDER BY key")?;
+            let rows = stmt.query_map([], |row| {
+                Ok(CoreSettingRecord {
+                    key: row.get(0)?,
+                    value_json: row.get(1)?,
+                })
+            })?;
+            for r in rows {
+                core_settings.push(r?);
+            }
+        }
+
+        let mut module_configs = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT module_id, key, value_json FROM module_configs ORDER BY module_id, key",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(ConfigEntryRecord {
+                    module_id: row.get(0)?,
+                    key: row.get(1)?,
+                    value_json: row.get(2)?,
+                })
+            })?;
+            for r in rows {
+                module_configs.push(r?);
+            }
+        }
+
+        let mut kv_store = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT module_id, key, value_json, updated_at FROM kv_store ORDER BY module_id, key",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(KvEntryRecord {
+                    module_id: row.get(0)?,
+                    key: row.get(1)?,
+                    value_json: row.get(2)?,
+                    updated_at: row.get(3)?,
+                })
+            })?;
+            for r in rows {
+                kv_store.push(r?);
+            }
+        }
+
+        let mut security_users = Vec::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT user_id, level, note FROM security_users ORDER BY user_id")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for r in rows {
+                let (user_id, lvl_raw, note) = r?;
+                security_users.push(SecurityUserRecord {
+                    user_id,
+                    level: serde_json::from_str(&lvl_raw)?,
+                    note,
+                });
+            }
+        }
+
+        let mut targeted_rules = Vec::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT scope_key, level FROM targeted_rules ORDER BY scope_key")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (scope_key, lvl_raw) = r?;
+                targeted_rules.push(TargetedRuleRecord {
+                    scope_key,
+                    level: serde_json::from_str(&lvl_raw)?,
+                });
+            }
+        }
+
+        drop(conn);
+        let installed_modules = self.list_module_records()?;
+
+        Ok(StorageSnapshot {
+            core_settings,
+            module_configs,
+            kv_store,
+            security_users,
+            targeted_rules,
+            installed_modules,
+        })
+    }
+
+    pub fn import_snapshot(
+        &self,
+        snapshot: &StorageSnapshot,
+        parts: &RestoreParts,
+    ) -> Result<RestoreStats> {
+        let mut conn = self.conn.lock().expect("storage mutex poisoned");
+        let tx = conn.transaction()?;
+        let mut stats = RestoreStats::default();
+
+        if parts.core_settings {
+            for item in &snapshot.core_settings {
+                tx.execute(
+                    "INSERT INTO core_settings (key, value_json) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                    params![item.key, item.value_json],
+                )?;
+                stats.core_settings += 1;
+            }
+        }
+
+        if parts.module_configs {
+            for item in &snapshot.module_configs {
+                tx.execute(
+                    "INSERT INTO module_configs (module_id, key, value_json) VALUES (?1, ?2, ?3) ON CONFLICT(module_id, key) DO UPDATE SET value_json = excluded.value_json",
+                    params![item.module_id, item.key, item.value_json],
+                )?;
+                stats.module_configs += 1;
+            }
+        }
+
+        if parts.kv_store {
+            for item in &snapshot.kv_store {
+                tx.execute(
+                    "INSERT INTO kv_store (module_id, key, value_json, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(module_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                    params![item.module_id, item.key, item.value_json, item.updated_at],
+                )?;
+                stats.kv_entries += 1;
+            }
+        }
+
+        if parts.security {
+            for item in &snapshot.security_users {
+                let level_json = serde_json::to_string(&item.level)?;
+                tx.execute(
+                    "INSERT INTO security_users (user_id, level, note) VALUES (?1, ?2, ?3) ON CONFLICT(user_id) DO UPDATE SET level = excluded.level, note = excluded.note",
+                    params![item.user_id, level_json, item.note],
+                )?;
+                stats.security_users += 1;
+            }
+            for item in &snapshot.targeted_rules {
+                let level_json = serde_json::to_string(&item.level)?;
+                tx.execute(
+                    "INSERT INTO targeted_rules (scope_key, level) VALUES (?1, ?2) ON CONFLICT(scope_key) DO UPDATE SET level = excluded.level",
+                    params![item.scope_key, level_json],
+                )?;
+                stats.targeted_rules += 1;
+            }
+        }
+
+        if parts.installed_modules {
+            for rec in &snapshot.installed_modules {
+                let kind_json = serde_json::to_string(&rec.source_kind)?;
+                let caps_vec: Vec<Capability> = rec.granted_caps.0.iter().copied().collect();
+                let caps_json = serde_json::to_string(&caps_vec)?;
+                tx.execute(
+                    "INSERT INTO installed_modules (module_id, source_kind, location, enabled, granted_caps_json) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(module_id) DO UPDATE SET source_kind = excluded.source_kind, location = excluded.location, enabled = excluded.enabled, granted_caps_json = excluded.granted_caps_json",
+                    params![
+                        rec.module_id,
+                        kind_json,
+                        rec.location,
+                        i32::from(rec.enabled),
+                        caps_json
+                    ],
+                )?;
+                stats.modules += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(stats)
     }
 }

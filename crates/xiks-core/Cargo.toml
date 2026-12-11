@@ -8,6 +8,7 @@ license.workspace = true
 xiks-types.workspace = true
 async-trait.workspace = true
 cargo_metadata.workspace = true
+flate2.workspace = true
 gix.workspace = true
 regex.workspace = true
 reqwest.workspace = true

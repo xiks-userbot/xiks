@@ -157,13 +157,13 @@ async fn main() -> Result<()> {
         }
         CliCommand::Run => {
             let cfg = load_or_create_config(&cli.config, false)?;
-            run_userbot(cfg).await?;
+            run_userbot(cfg, &cli.config).await?;
         }
     }
     Ok(())
 }
 
-async fn run_userbot(cfg: AppConfig) -> Result<()> {
+async fn run_userbot(cfg: AppConfig, config_path: &Path) -> Result<()> {
     init_terminal_theme();
     std::fs::create_dir_all(&cfg.data_dir)?;
     std::fs::create_dir_all(&cfg.plugins_dir)?;
@@ -210,6 +210,7 @@ async fn run_userbot(cfg: AppConfig) -> Result<()> {
         auto_clean_ui: cfg.auto_clean_ui.unwrap_or(true),
         plugins_dir: cfg.plugins_dir.to_string_lossy().to_string(),
         data_dir: cfg.data_dir.to_string_lossy().to_string(),
+        config_path: config_path.to_string_lossy().to_string(),
     };
 
     let core = XiksCore::boot(storage.clone(), initial_core, connected.gateway.clone())?;

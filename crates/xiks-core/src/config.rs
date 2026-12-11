@@ -32,6 +32,16 @@ impl ConfigManager {
                 } else if saved.plugins_dir.trim().is_empty() {
                     saved.plugins_dir = "plugins".into();
                 }
+                if !initial_core.data_dir.trim().is_empty() {
+                    saved.data_dir = initial_core.data_dir;
+                } else if saved.data_dir.trim().is_empty() {
+                    saved.data_dir = "data".into();
+                }
+                if !initial_core.config_path.trim().is_empty() {
+                    saved.config_path = initial_core.config_path;
+                } else if saved.config_path.trim().is_empty() {
+                    saved.config_path = "xiks.toml".into();
+                }
                 saved.version = initial_core.version;
                 saved
             }

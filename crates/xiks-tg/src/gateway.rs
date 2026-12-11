@@ -574,6 +574,34 @@ impl TelegramGateway for GrammersGateway {
             bytes,
         }))
     }
+
+    async fn send_document(
+        &self,
+        chat_id: i64,
+        file_name: &str,
+        bytes: Vec<u8>,
+        caption: &RichText,
+        opts: SendOptions,
+    ) -> Result<SentMessage> {
+        let peer = self.resolve_peer_ref(chat_id).await?;
+        let total = bytes.len();
+        let mut cursor = std::io::Cursor::new(bytes);
+        let uploaded = self
+            .user_client
+            .upload_stream(&mut cursor, total, file_name.to_string())
+            .await
+            .map_err(|e| CoreError::Telegram(format!("upload_stream failed: {e}")))?;
+        let input = to_input_message(caption, opts, None).file(uploaded);
+        let sent = self
+            .user_client
+            .send_message(peer, input)
+            .await
+            .map_err(|e| CoreError::Telegram(e.to_string()))?;
+        Ok(SentMessage {
+            chat_id,
+            message_id: sent.id(),
+        })
+    }
 }
 
 fn rand_id() -> i64 {

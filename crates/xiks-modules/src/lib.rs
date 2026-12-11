@@ -1,3 +1,4 @@
+pub mod core_backup;
 pub mod core_config;
 pub mod core_help;
 pub mod core_loader;
@@ -5,6 +6,7 @@ pub mod core_pkg;
 pub mod core_security;
 pub mod core_sys;
 
+pub use core_backup::CoreBackupModule;
 pub use core_config::CoreConfigModule;
 pub use core_help::CoreHelpModule;
 pub use core_loader::CoreLoaderModule;
@@ -24,6 +26,7 @@ pub async fn register_builtin_modules(registry: &ModuleRegistry) -> Result<()> {
         Arc::new(CoreLoaderModule::new()),
         Arc::new(CorePkgModule::new()),
         Arc::new(CoreSecurityModule::new()),
+        Arc::new(CoreBackupModule::new()),
     ];
     for driver in builtins {
         registry
@@ -2645,5 +2648,241 @@ mod tests {
                     .any(|c| matches!(c, RecordedTelegramCall::Delete { .. }))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn backup_and_restore_work_via_config_cli_flags_and_chat_reply() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("xiks_backup_mod_test_{uniq}"));
+        let plugins_a = base.join("host_a/plugins");
+        let data_a = base.join("host_a/data");
+        let plugins_b = base.join("host_b/plugins");
+        let data_b = base.join("host_b/data");
+        std::fs::create_dir_all(&plugins_a).unwrap();
+        std::fs::create_dir_all(&data_a).unwrap();
+        let toml_a = base.join("host_a/xiks.toml");
+        std::fs::write(&toml_a, "api_id = 1\napi_hash = \"secret\"\n").unwrap();
+
+        let wasm_alpha = plugins_a.join("alpha.wasm");
+        let wasm_beta = plugins_a.join("beta.wasm");
+        std::fs::write(&wasm_alpha, b"\0asm\x01\0\0\0alpha_mod").unwrap();
+        std::fs::write(&wasm_beta, b"\0asm\x01\0\0\0beta_mod").unwrap();
+
+        // Boot Host A with two loaded modules, custom prefixes, sudoer, and KV data.
+        let storage_a = Storage::open_in_memory().unwrap();
+        let tg_a = Arc::new(MemoryTelegramGateway::new(true));
+        let core_a = XiksCore::boot(
+            storage_a,
+            CoreInfo {
+                owner_id: 10,
+                inline_bot_username: Some("xiks_bot".into()),
+                plugins_dir: plugins_a.to_string_lossy().to_string(),
+                data_dir: data_a.to_string_lossy().to_string(),
+                config_path: toml_a.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            tg_a.clone(),
+        )
+        .unwrap();
+        core_a.registry.register_loader(Arc::new(MockDynamicLoader));
+        register_builtin_modules(&core_a.registry).await.unwrap();
+
+        let send_a = |msg_id: i32, chat_id: i64, text: &str| {
+            let disp = core_a.dispatcher.clone();
+            let text = text.to_string();
+            async move {
+                disp.dispatch_message(IncomingMessage {
+                    chat_id,
+                    chat_kind: ChatKind::Private,
+                    chat_title: None,
+                    message_id: msg_id,
+                    sender_id: Some(10),
+                    sender_name: Some("Owner".into()),
+                    sender_username: None,
+                    is_outgoing: true,
+                    text,
+                    reply_to_msg_id: None,
+                    timestamp: msg_id as i64,
+                })
+                .await
+                .unwrap();
+            }
+        };
+
+        send_a(1, 10, &format!(".loadmod \"{}\"", wasm_alpha.display())).await;
+        send_a(2, 10, &format!(".loadmod \"{}\"", wasm_beta.display())).await;
+        send_a(3, 10, ".prefix >").await;
+        send_a(4, 10, ">sudo add 55").await;
+        core_a
+            .storage
+            .kv_set_raw("wasm.alpha", "note", r#""hello""#)
+            .unwrap();
+        core_a
+            .storage
+            .kv_set_raw("wasm.beta", "note", r#""ignored""#)
+            .unwrap();
+
+        // 1. Default `.backup` configured via `.cfg backup`: filter to `alpha` and save to disk (`output_mode = file`).
+        send_a(5, 10, ">cfg backup modules_filter wasm.alpha").await;
+        let mark = tg_a.calls.lock().unwrap().len();
+        send_a(6, 10, ">backup").await;
+        let backup_dir = data_a.join("backups");
+        let saved_files: Vec<_> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "gz"))
+            .collect();
+        assert_eq!(saved_files.len(), 1);
+        assert!(
+            !tg_a.calls.lock().unwrap()[mark..]
+                .iter()
+                .any(|c| matches!(c, RecordedTelegramCall::SendDocument { .. }))
+        );
+
+        // 2. `.backup list --simple` displays local archives.
+        let mark = tg_a.calls.lock().unwrap().len();
+        send_a(7, 10, ">backup list --simple").await;
+        assert!(tg_a.calls.lock().unwrap()[mark..].iter().any(|c| matches!(
+            c,
+            RecordedTelegramCall::Edit { text, .. } if text.contains(".tar.gz")
+        )));
+
+        // 3. CLI overrides: `--to chat --chat here --only modules,configs,kv,core,security -m wasm.alpha`
+        //    AND test `--with-toml -p <custom> --to both`:
+        let mark = tg_a.calls.lock().unwrap().len();
+        send_a(
+            8,
+            -10077,
+            ">backup --to chat --chat here -m wasm.alpha --with-toml",
+        )
+        .await;
+        let sent_doc_bytes = tg_a.calls.lock().unwrap()[mark..]
+            .iter()
+            .find_map(|c| match c {
+                RecordedTelegramCall::SendDocument {
+                    chat_id: -10077,
+                    file_name,
+                    bytes,
+                    ..
+                } if file_name.ends_with(".tar.gz") => Some(bytes.clone()),
+                _ => None,
+            })
+            .expect("expected SendDocument to target chat -10077");
+
+        let custom_out = base.join("custom_export/snap.tar.gz");
+        let mark = tg_a.calls.lock().unwrap().len();
+        send_a(
+            9,
+            10,
+            &format!(
+                ">backup --to both -p \"{}\" --no-modules -n",
+                custom_out.display()
+            ),
+        )
+        .await;
+        assert!(!custom_out.exists(), "--dry-run must not write disk file");
+        assert!(
+            !tg_a.calls.lock().unwrap()[mark..]
+                .iter()
+                .any(|c| matches!(c, RecordedTelegramCall::SendDocument { .. })),
+            "--dry-run must not upload file to Telegram"
+        );
+
+        send_a(
+            10,
+            10,
+            &format!(
+                ">backup --to file -p \"{}\" --only modules -m wasm.beta",
+                custom_out.display()
+            ),
+        )
+        .await;
+        assert!(custom_out.is_file());
+        let beta_inspect =
+            xiks_core::backup::inspect_backup(&std::fs::read(&custom_out).unwrap()).unwrap();
+        assert_eq!(
+            beta_inspect.manifest.module_ids,
+            vec!["wasm.beta".to_string()]
+        );
+        assert_eq!(beta_inspect.manifest.counts.kv_entries, 0);
+
+        // 4. Restore onto clean Host B by replying to the uploaded `.tar.gz` message in chat!
+        let storage_b = Storage::open_in_memory().unwrap();
+        let tg_b = Arc::new(MemoryTelegramGateway::new(true));
+        let toml_b = base.join("host_b/xiks.toml");
+        let core_b = XiksCore::boot(
+            storage_b,
+            CoreInfo {
+                owner_id: 20,
+                inline_bot_username: Some("xiks_bot".into()),
+                plugins_dir: plugins_b.to_string_lossy().to_string(),
+                data_dir: data_b.to_string_lossy().to_string(),
+                config_path: toml_b.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            tg_b.clone(),
+        )
+        .unwrap();
+        core_b.registry.register_loader(Arc::new(MockDynamicLoader));
+        register_builtin_modules(&core_b.registry).await.unwrap();
+
+        tg_b.seed_media(
+            20,
+            500,
+            xiks_types::DownloadedMedia {
+                file_name: Some("chat_bak.tar.gz".into()),
+                mime_type: Some("application/gzip".into()),
+                bytes: sent_doc_bytes,
+            },
+        );
+
+        core_b
+            .dispatcher
+            .dispatch_message(IncomingMessage {
+                chat_id: 20,
+                chat_kind: ChatKind::Private,
+                chat_title: None,
+                message_id: 1,
+                sender_id: Some(20),
+                sender_name: Some("OwnerB".into()),
+                sender_username: None,
+                is_outgoing: true,
+                text: ".restore -f --with-toml --simple".into(),
+                reply_to_msg_id: Some(500),
+                timestamp: 1,
+            })
+            .await
+            .unwrap();
+
+        // Restored prefixes, sudoers, KV, xiks.toml, AND hot-loaded `wasm.alpha` (excluding `wasm.beta`)!
+        assert_eq!(core_b.config.core_info().prefixes, vec![">".to_string()]);
+        assert_eq!(
+            core_b.security.user_level(55, false).unwrap(),
+            xiks_types::SecurityLevel::Sudo
+        );
+        assert_eq!(
+            core_b
+                .storage
+                .kv_get_raw("wasm.alpha", "note")
+                .unwrap()
+                .as_deref(),
+            Some(r#""hello""#)
+        );
+        assert!(
+            core_b
+                .storage
+                .kv_get_raw("wasm.beta", "note")
+                .unwrap()
+                .is_none()
+        );
+        assert!(core_b.registry.module_handle("wasm.alpha").is_some());
+        assert!(core_b.registry.module_handle("wasm.beta").is_none());
+        assert!(plugins_b.join("alpha.wasm").is_file());
+        assert!(toml_b.is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -117,6 +117,17 @@ pub trait TelegramGateway: Send + Sync {
     ) -> Result<Option<DownloadedMedia>> {
         Ok(None)
     }
+
+    async fn send_document(
+        &self,
+        chat_id: i64,
+        _file_name: &str,
+        _bytes: Vec<u8>,
+        caption: &RichText,
+        opts: SendOptions,
+    ) -> Result<SentMessage> {
+        self.send_message(chat_id, caption, opts, None).await
+    }
 }
 
 /// Recorded outbound action for offline unit & integration tests.
@@ -126,6 +137,12 @@ pub enum RecordedTelegramCall {
         chat_id: i64,
         text: String,
         has_buttons: bool,
+    },
+    SendDocument {
+        chat_id: i64,
+        file_name: String,
+        bytes: Vec<u8>,
+        caption: String,
     },
     Edit {
         chat_id: i64,
@@ -235,6 +252,39 @@ impl TelegramGateway for MemoryTelegramGateway {
         Ok(SentMessage {
             chat_id,
             message_id: self.alloc_msg_id(),
+        })
+    }
+
+    async fn send_document(
+        &self,
+        chat_id: i64,
+        file_name: &str,
+        bytes: Vec<u8>,
+        caption: &RichText,
+        _opts: SendOptions,
+    ) -> Result<SentMessage> {
+        let message_id = self.alloc_msg_id();
+        self.calls
+            .lock()
+            .expect("calls")
+            .push(RecordedTelegramCall::SendDocument {
+                chat_id,
+                file_name: file_name.to_string(),
+                bytes: bytes.clone(),
+                caption: caption.text.clone(),
+            });
+        self.seed_media(
+            chat_id,
+            message_id,
+            DownloadedMedia {
+                file_name: Some(file_name.to_string()),
+                mime_type: Some("application/gzip".into()),
+                bytes,
+            },
+        );
+        Ok(SentMessage {
+            chat_id,
+            message_id,
         })
     }
 

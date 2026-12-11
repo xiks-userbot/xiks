@@ -31,6 +31,7 @@ anyhow = "1"
 async-trait = "0.1"
 cargo_metadata = "0.23.1"
 clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
 gix = { version = "0.91.0", default-features = false, features = ["basic", "sha1", "auto-chain-error", "worktree-mutation", "blocking-http-transport-reqwest-rust-tls"] }
 grammers-client = { version = "0.12.0", features = ["html", "markdown"] }
 grammers-mtsender = "0.12.0"
