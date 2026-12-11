@@ -17,4 +17,6 @@ theme = "aurora"
 ui_access = "sudo"
 # command_access: "owner" | "sudo" | "public"
 command_access = "sudo"
+# Авто-удалять предыдущее inline-меню компаньона в том же чате при открытии нового
+auto_clean_ui = true
 catch_up = false

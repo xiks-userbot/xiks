@@ -145,6 +145,18 @@ impl CoreConfigModule {
             .with_validator(Validator::Choice {
                 options: CommandAccessPolicy::options(),
             }),
+            ConfigField::new(
+                "auto_clean_ui",
+                ConfigValue::Bool(true),
+                LocalizedText::new(
+                    "Auto-delete the previous companion inline menu in the same chat when opening a new one",
+                )
+                .with(
+                    "ru",
+                    "Авто-удалять предыдущее inline-меню компаньона в этом чате при открытии нового",
+                ),
+            )
+            .with_validator(Validator::Boolean),
         ]);
         Self { manifest: m }
     }
@@ -633,6 +645,11 @@ impl ModuleDriver for CoreConfigModule {
             "command_access",
             ConfigValue::String(latest.command_access.as_str().into()),
         );
+        let _ = host.config_manager().set(
+            "core.config",
+            "auto_clean_ui",
+            ConfigValue::Bool(latest.auto_clean_ui),
+        );
         Ok(())
     }
 
@@ -688,6 +705,12 @@ impl ModuleDriver for CoreConfigModule {
                 {
                     host.config_manager()
                         .update_core_info(|c| c.command_access = policy)?;
+                }
+            }
+            "auto_clean_ui" => {
+                if let Some(enabled) = value.as_bool() {
+                    host.config_manager()
+                        .update_core_info(|c| c.auto_clean_ui = enabled)?;
                 }
             }
             _ => {}

@@ -54,6 +54,7 @@ pub enum TokenTarget {
 struct UiState {
     sessions: HashMap<String, UiSession>,
     session_order: VecDeque<String>,
+    active_inline_by_chat: HashMap<i64, String>,
     tokens: HashMap<String, TokenTarget>,
     prompts: HashMap<(i64, i64), PendingPrompt>,
 }
@@ -178,14 +179,27 @@ impl UiEngine {
                     .send_inline_view(chat_id, reply_to, bot, &token)
                     .await
                 {
-                    if let Some(outgoing_id) = edit_outgoing_msg_id {
-                        let _ = self
-                            .telegram
-                            .delete_messages(chat_id, &[outgoing_id], true)
-                            .await;
+                    let mut to_delete = Vec::new();
+                    if let Some(outgoing_id) = edit_outgoing_msg_id.filter(|id| *id > 0) {
+                        to_delete.push(outgoing_id);
                     }
                     if sent.message_id > 0 {
                         self.update_session_message_ref(&session_id, Some(sent.message_id), None);
+                        if let Some(prev_mid) = self.replace_active_inline(
+                            chat_id,
+                            &session_id,
+                            self.config.core_info().auto_clean_ui,
+                        ) && prev_mid != sent.message_id
+                            && !to_delete.contains(&prev_mid)
+                        {
+                            to_delete.push(prev_mid);
+                        }
+                    }
+                    if !to_delete.is_empty() {
+                        let _ = self
+                            .telegram
+                            .delete_messages(chat_id, &to_delete, true)
+                            .await;
                     }
                     return Ok(session_id);
                 }
@@ -268,12 +282,7 @@ impl UiEngine {
     pub async fn close_session(&self, session_id: &str) -> Result<()> {
         let sess = {
             let mut guard = self.state.write().expect("ui state lock");
-            guard.tokens.retain(|_, target| match target {
-                TokenTarget::Button {
-                    session_id: sid, ..
-                } => sid != session_id,
-            });
-            guard.sessions.remove(session_id)
+            Self::remove_session_locked(&mut guard, session_id)
         };
         let Some(sess) = sess else {
             return Ok(());
@@ -516,6 +525,42 @@ impl UiEngine {
         format!("x:{prefix}{id:x}")
     }
 
+    fn remove_session_locked(guard: &mut UiState, session_id: &str) -> Option<UiSession> {
+        guard.tokens.retain(|_, target| match target {
+            TokenTarget::Button {
+                session_id: sid, ..
+            } => sid != session_id,
+        });
+        guard
+            .active_inline_by_chat
+            .retain(|_, sid| sid != session_id);
+        guard.sessions.remove(session_id)
+    }
+
+    fn replace_active_inline(
+        &self,
+        chat_id: i64,
+        new_session_id: &str,
+        auto_clean: bool,
+    ) -> Option<i32> {
+        if chat_id == 0 {
+            return None;
+        }
+        let mut guard = self.state.write().expect("ui state lock");
+        let prev_sid = guard
+            .active_inline_by_chat
+            .insert(chat_id, new_session_id.to_string())?;
+        if prev_sid == new_session_id || !auto_clean {
+            return None;
+        }
+        let prev_sess = Self::remove_session_locked(&mut guard, &prev_sid)?;
+        if prev_sess.chat_id == chat_id {
+            prev_sess.message_id.filter(|id| *id > 0)
+        } else {
+            None
+        }
+    }
+
     fn insert_session(&self, session: UiSession) {
         let mut guard = self.state.write().expect("ui state lock");
         let id = session.id.clone();
@@ -523,10 +568,7 @@ impl UiEngine {
         guard.session_order.push_back(id);
         while guard.session_order.len() > MAX_SESSIONS {
             if let Some(evicted) = guard.session_order.pop_front() {
-                guard.sessions.remove(&evicted);
-                guard.tokens.retain(|_, target| match target {
-                    TokenTarget::Button { session_id, .. } => session_id != &evicted,
-                });
+                Self::remove_session_locked(&mut guard, &evicted);
             }
         }
     }

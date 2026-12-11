@@ -109,7 +109,12 @@ impl Dispatcher {
                     break;
                 };
 
-                let capture = Arc::new(IoCapture::new(inv.piped, inv.is_simple_requested()));
+                let outgoing_cmd = msg.is_outgoing.then_some((msg.chat_id, msg.message_id));
+                let capture = Arc::new(IoCapture::new_for_command(
+                    inv.piped,
+                    inv.is_simple_requested(),
+                    outgoing_cmd,
+                ));
                 let host_with_io = host.with_io_capture(Arc::clone(&capture));
 
                 if inv.is_help_requested() {

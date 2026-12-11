@@ -62,6 +62,8 @@ struct AppConfig {
     #[serde(default)]
     pub command_access: Option<String>,
     #[serde(default)]
+    pub auto_clean_ui: Option<bool>,
+    #[serde(default)]
     pub catch_up: bool,
 }
 
@@ -104,6 +106,7 @@ fn load_or_create_config(path: &Path, force_recreate: bool) -> Result<AppConfig>
         theme: wizard.theme,
         ui_access: None,
         command_access: None,
+        auto_clean_ui: None,
         catch_up: false,
     };
     let serialized = toml::to_string_pretty(&cfg)?;
@@ -204,18 +207,23 @@ async fn run_userbot(cfg: AppConfig) -> Result<()> {
         owner_id: connected.owner_id,
         ui_access: ui_access_override.unwrap_or_default(),
         command_access: cmd_access_override.unwrap_or_default(),
+        auto_clean_ui: cfg.auto_clean_ui.unwrap_or(true),
         plugins_dir: cfg.plugins_dir.to_string_lossy().to_string(),
         data_dir: cfg.data_dir.to_string_lossy().to_string(),
     };
 
     let core = XiksCore::boot(storage.clone(), initial_core, connected.gateway.clone())?;
-    if ui_access_override.is_some() || cmd_access_override.is_some() {
+    if ui_access_override.is_some() || cmd_access_override.is_some() || cfg.auto_clean_ui.is_some()
+    {
         core.config.update_core_info(|c| {
             if let Some(u) = ui_access_override {
                 c.ui_access = u;
             }
             if let Some(cmd) = cmd_access_override {
                 c.command_access = cmd;
+            }
+            if let Some(auto_clean) = cfg.auto_clean_ui {
+                c.auto_clean_ui = auto_clean;
             }
         })?;
     }

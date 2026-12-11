@@ -37,23 +37,42 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Per-invocation virtual output capture used for `--simple` and shell pipelines (`|`).
+/// Per-invocation virtual output capture used for `--simple` and shell pipelines (`|`),
+/// plus outgoing command message tracking so plugins (including WASM) inherit clean deletion/editing.
 #[derive(Debug)]
 pub struct IoCapture {
     pub piped: bool,
     pub simple: bool,
     written: AtomicBool,
     chunks: Mutex<Vec<RichText>>,
+    outgoing_cmd: Mutex<Option<(i64, i32)>>,
 }
 
 impl IoCapture {
     pub fn new(piped: bool, simple: bool) -> Self {
+        Self::new_for_command(piped, simple, None)
+    }
+
+    pub fn new_for_command(piped: bool, simple: bool, outgoing_cmd: Option<(i64, i32)>) -> Self {
         Self {
             piped,
             simple,
             written: AtomicBool::new(false),
             chunks: Mutex::new(Vec::new()),
+            outgoing_cmd: Mutex::new(outgoing_cmd),
         }
+    }
+
+    pub fn take_outgoing_for_chat(&self, chat_id: i64) -> Option<i32> {
+        let mut guard = self.outgoing_cmd.lock().expect("io outgoing_cmd lock");
+        if let Some((cmd_chat_id, msg_id)) = *guard
+            && cmd_chat_id == chat_id
+            && msg_id > 0
+        {
+            *guard = None;
+            return Some(msg_id);
+        }
+        None
     }
 
     pub fn push(&self, chunk: RichText) {
@@ -339,7 +358,10 @@ impl HostBridge {
             Some(inv.message.message_id)
         };
         let edit_outgoing = if inv.message.is_outgoing {
-            Some(inv.message.message_id)
+            self.io_capture
+                .as_ref()
+                .and_then(|c| c.take_outgoing_for_chat(inv.message.chat_id))
+                .or(Some(inv.message.message_id))
         } else {
             None
         };
@@ -371,6 +393,8 @@ impl HostBridge {
                 capture.push(rendered);
                 return Ok("stdout".to_string());
             }
+            let resolved_edit_outgoing =
+                edit_outgoing_msg_id.or_else(|| capture.take_outgoing_for_chat(chat_id));
             if capture.simple {
                 return self
                     .ui
@@ -379,12 +403,23 @@ impl HostBridge {
                         owner_user_id,
                         chat_id,
                         reply_to,
-                        edit_outgoing_msg_id,
+                        resolved_edit_outgoing,
                         view,
                         UiOutputMode::SimpleText,
                     )
                     .await;
             }
+            return self
+                .ui
+                .send_view(
+                    &self.module_id,
+                    owner_user_id,
+                    chat_id,
+                    reply_to,
+                    resolved_edit_outgoing,
+                    view,
+                )
+                .await;
         }
         self.ui
             .send_view(

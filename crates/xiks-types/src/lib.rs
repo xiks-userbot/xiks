@@ -162,6 +162,10 @@ fn default_data_dir() -> String {
     "data".into()
 }
 
+fn default_auto_clean_ui() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreInfo {
     pub version: String,
@@ -174,6 +178,8 @@ pub struct CoreInfo {
     pub ui_access: UiAccessPolicy,
     #[serde(default)]
     pub command_access: CommandAccessPolicy,
+    #[serde(default = "default_auto_clean_ui")]
+    pub auto_clean_ui: bool,
     #[serde(default = "default_plugins_dir")]
     pub plugins_dir: String,
     #[serde(default = "default_data_dir")]
@@ -191,6 +197,7 @@ impl Default for CoreInfo {
             owner_id: 0,
             ui_access: UiAccessPolicy::default(),
             command_access: CommandAccessPolicy::default(),
+            auto_clean_ui: default_auto_clean_ui(),
             plugins_dir: default_plugins_dir(),
             data_dir: default_data_dir(),
         }

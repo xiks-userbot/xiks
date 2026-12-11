@@ -686,6 +686,10 @@ mod tests {
                 c,
                 RecordedTelegramCall::Edit { text, .. } if text.contains("milk")
             )));
+            assert!(calls.iter().any(|c| matches!(
+                c,
+                RecordedTelegramCall::Delete { chat_id: 42, message_ids } if message_ids.contains(&2)
+            )));
             calls
                 .iter()
                 .find_map(|c| match c {
@@ -751,7 +755,7 @@ mod tests {
         );
         assert!(recent.iter().any(|c| matches!(
             c,
-            RecordedTelegramCall::Send { text, .. } if text.contains("milk")
+            RecordedTelegramCall::Edit { text, .. } if text.contains("milk")
         )));
     }
 

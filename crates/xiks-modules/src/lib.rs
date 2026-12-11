@@ -783,7 +783,7 @@ mod tests {
         // 2. Switch via `.cfg core ui_access owner`: now even Sudo (20) is denied!
         core.dispatcher
             .dispatch_message(IncomingMessage {
-                chat_id: 1,
+                chat_id: 999,
                 chat_kind: ChatKind::Private,
                 chat_title: None,
                 message_id: 11,
@@ -816,7 +816,7 @@ mod tests {
         // 3. Switch via `.cfg core ui_access caller`: caller (20) can touch their own UI, not owner's UI.
         core.dispatcher
             .dispatch_message(IncomingMessage {
-                chat_id: 1,
+                chat_id: 999,
                 chat_kind: ChatKind::Private,
                 chat_title: None,
                 message_id: 12,
@@ -841,10 +841,10 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, RecordedTelegramCall::AnswerCallback { alert: true, .. }))
         );
-        // User 20 invokes `.tap` -> user 20 can click their own menu!
+        // User 20 invokes `.tap` in chat 2 -> user 20 can click their own menu!
         core.dispatcher
             .dispatch_message(IncomingMessage {
-                chat_id: 1,
+                chat_id: 2,
                 chat_kind: ChatKind::Group,
                 chat_title: None,
                 message_id: 13,
@@ -892,7 +892,7 @@ mod tests {
         // 4. Switch to `public` by clicking the Choice button inside `.cfg core ui_access` UI, and verify persistence!
         core.dispatcher
             .dispatch_message(IncomingMessage {
-                chat_id: 1,
+                chat_id: 999,
                 chat_kind: ChatKind::Private,
                 chat_title: None,
                 message_id: 14,
@@ -1786,7 +1786,6 @@ mod tests {
             compiled
         };
 
-        let mut last_ping_help_btn = None;
         for (idx, (cmd, expected_substr)) in [
             (">ping", "Pong"),
             (">info", "Xiks"),
@@ -1817,8 +1816,10 @@ mod tests {
                 compiled.content.text
             );
 
+            // Friend with `ui_access = sudo` can also click the inline button from `>ping`
+            // right while `>ping` is the active inline menu in the chat.
             if cmd == ">ping" {
-                last_ping_help_btn = compiled
+                let help_btn = compiled
                     .rows
                     .iter()
                     .flatten()
@@ -1826,32 +1827,30 @@ mod tests {
                     .and_then(|b| match &b.action {
                         CompiledButtonAction::CallbackData(d) => Some(d.clone()),
                         _ => None,
-                    });
+                    })
+                    .expect("expected OpenHelp button on >ping card");
+                let cb_mark = tg.calls.lock().unwrap().len();
+                core.dispatcher
+                    .dispatch_callback(CallbackEvent {
+                        session_id: String::new(),
+                        callback_id: "sudo_ping_btn".into(),
+                        payload: help_btn,
+                        user_id: 20,
+                        chat_id: Some(100),
+                        message_id: None,
+                        is_inline: true,
+                        inline_message_id: Some("im_ping_btn".into()),
+                    })
+                    .await
+                    .unwrap();
+                assert!(tg.calls.lock().unwrap()[cb_mark..].iter().any(|c| matches!(
+                    c,
+                    RecordedTelegramCall::EditInline { text, .. }
+                        if !text.contains("Pong")
+                            && (text.contains("Xiks") || text.contains("Help") || text.contains("Помощь") || text.contains("System"))
+                )));
             }
         }
-
-        // Friend with `ui_access = sudo` can also click the inline button from `>ping`.
-        let help_btn = last_ping_help_btn.expect("expected OpenHelp button on >ping card");
-        let cb_mark = tg.calls.lock().unwrap().len();
-        core.dispatcher
-            .dispatch_callback(CallbackEvent {
-                session_id: String::new(),
-                callback_id: "sudo_ping_btn".into(),
-                payload: help_btn,
-                user_id: 20,
-                chat_id: Some(100),
-                message_id: None,
-                is_inline: true,
-                inline_message_id: Some("im_ping_btn".into()),
-            })
-            .await
-            .unwrap();
-        assert!(tg.calls.lock().unwrap()[cb_mark..].iter().any(|c| matches!(
-            c,
-            RecordedTelegramCall::EditInline { text, .. }
-                if !text.contains("Pong")
-                    && (text.contains("Xiks") || text.contains("Help") || text.contains("Помощь") || text.contains("System"))
-        )));
 
         // Owner-only admin commands still stay ignored for Sudo(20).
         for (idx, cmd) in [">cfg", ">sec", ">loadmod", ">pkg"].into_iter().enumerate() {
@@ -2377,5 +2376,146 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, RecordedTelegramCall::EditInline { .. }))
         );
+    }
+
+    #[tokio::test]
+    async fn auto_clean_ui_deletes_prev_inline_menu_and_toggles_via_cfg() {
+        let storage = Storage::open_in_memory().unwrap();
+        let tg = Arc::new(MemoryTelegramGateway::new(true));
+        let core = XiksCore::boot(
+            storage.clone(),
+            CoreInfo {
+                owner_id: 1,
+                inline_bot_username: Some("xiks_bot".into()),
+                ..Default::default()
+            },
+            tg.clone(),
+        )
+        .unwrap();
+        register_builtin_modules(&core.registry).await.unwrap();
+        assert!(core.config.core_info().auto_clean_ui);
+
+        let send_cmd = |msg_id: i32, text: &str| {
+            let disp = core.dispatcher.clone();
+            let text = text.to_string();
+            async move {
+                disp.dispatch_message(IncomingMessage {
+                    chat_id: 77,
+                    chat_kind: ChatKind::Private,
+                    chat_title: None,
+                    message_id: msg_id,
+                    sender_id: Some(1),
+                    sender_name: Some("Owner".into()),
+                    sender_username: None,
+                    is_outgoing: true,
+                    text,
+                    reply_to_msg_id: None,
+                    timestamp: msg_id as i64,
+                })
+                .await
+                .unwrap();
+            }
+        };
+
+        // 1. `.ping` (msg 1) -> deletes cmd `1`, sends first inline menu.
+        send_cmd(1, ".ping").await;
+        let ping_token = tg
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                RecordedTelegramCall::SendInline { token, .. } => Some(token.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let ping_sid = ping_token.strip_prefix("xiks_ui:").unwrap().to_string();
+        let ping_mid = core
+            .ui
+            .get_session(&ping_sid)
+            .and_then(|s| s.message_id)
+            .expect("expected stored inline message_id");
+        let ping_btn = match &core
+            .ui
+            .prepare_inline_session_result(&ping_token)
+            .unwrap()
+            .rows[0][0]
+            .action
+        {
+            CompiledButtonAction::CallbackData(d) => d.clone(),
+            _ => panic!("expected callback"),
+        };
+
+        // 2. `.help` (msg 2) in the SAME chat -> deletes BOTH `2` (outgoing cmd) AND `ping_mid` (old inline UI)!
+        let mark = tg.calls.lock().unwrap().len();
+        send_cmd(2, ".help").await;
+        {
+            let recent = &tg.calls.lock().unwrap()[mark..];
+            assert!(recent.iter().any(|c| matches!(
+                c,
+                RecordedTelegramCall::Delete { chat_id: 77, message_ids }
+                    if message_ids.contains(&2) && message_ids.contains(&ping_mid)
+            )));
+        }
+        assert!(core.ui.get_session(&ping_sid).is_none());
+        // Old button reports expired session cleanly.
+        let mark = tg.calls.lock().unwrap().len();
+        core.dispatcher
+            .dispatch_callback(CallbackEvent {
+                session_id: String::new(),
+                callback_id: "cb_expired".into(),
+                payload: ping_btn,
+                user_id: 1,
+                chat_id: None,
+                message_id: None,
+                is_inline: true,
+                inline_message_id: Some("im_old".into()),
+            })
+            .await
+            .unwrap();
+        assert!(tg.calls.lock().unwrap()[mark..].iter().any(|c| matches!(
+            c,
+            RecordedTelegramCall::AnswerCallback { text: Some(t), alert: true, .. }
+                if t.contains("устарела")
+        )));
+
+        // 3. Disable `auto_clean_ui` via `.cfg core auto_clean_ui false` & verify SQLite persistence.
+        send_cmd(3, ".cfg core auto_clean_ui false").await;
+        assert!(!core.config.core_info().auto_clean_ui);
+        let rebooted = XiksCore::boot(storage, CoreInfo::default(), tg.clone()).unwrap();
+        assert!(!rebooted.config.core_info().auto_clean_ui);
+
+        // 4. With `auto_clean_ui = false`, `.ping` then `.help` keeps previous `.ping` inline menu intact!
+        send_cmd(4, ".ping").await;
+        let ping2_token = tg
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                RecordedTelegramCall::SendInline { token, .. } => Some(token.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let ping2_sid = ping2_token.strip_prefix("xiks_ui:").unwrap().to_string();
+        let ping2_mid = core.ui.get_session(&ping2_sid).unwrap().message_id.unwrap();
+
+        let mark = tg.calls.lock().unwrap().len();
+        send_cmd(5, ".help").await;
+        {
+            let recent = &tg.calls.lock().unwrap()[mark..];
+            assert!(recent.iter().any(|c| matches!(
+                c,
+                RecordedTelegramCall::Delete { chat_id: 77, message_ids }
+                    if message_ids == &[5]
+            )));
+            assert!(!recent.iter().any(|c| matches!(
+                c,
+                RecordedTelegramCall::Delete { message_ids, .. } if message_ids.contains(&ping2_mid)
+            )));
+        }
+        assert!(core.ui.get_session(&ping2_sid).is_some());
     }
 }
