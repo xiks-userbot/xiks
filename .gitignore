@@ -1,0 +1,24 @@
+# Rust / Cargo build outputs
+/target/
+**/target/
+**/*.rs.bk
+**/*.wasm
+
+# Local runtime state, Telegram sessions, databases & installed plugins
+/data/
+/plugins/
+/py_worker/
+xiks.toml
+*.session
+*.session-*
+*.db
+*.db-*
+__pycache__/
+*.py[cod]
+.env
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

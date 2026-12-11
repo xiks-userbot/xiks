@@ -1,0 +1,17 @@
+[package]
+name = "xiks-tg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xiks-types.workspace = true
+xiks-core.workspace = true
+async-trait.workspace = true
+grammers-client.workspace = true
+grammers-mtsender.workspace = true
+grammers-session.workspace = true
+grammers-tl-types.workspace = true
+rusqlite.workspace = true
+tokio.workspace = true
+tracing.workspace = true

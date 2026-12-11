@@ -1,0 +1,173 @@
+package xiks:plugin@0.1.0;
+
+/// Core shared types across the host <-> WASM plugin boundary.
+interface types {
+    enum log-level {
+        trace,
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    enum chat-kind {
+        private-chat,
+        group,
+        supergroup,
+        channel,
+        bot,
+        unknown,
+    }
+
+    record incoming-message {
+        chat-id: s64,
+        chat-kind: chat-kind,
+        chat-title: option<string>,
+        message-id: s32,
+        sender-id: option<s64>,
+        sender-name: option<string>,
+        sender-username: option<string>,
+        is-outgoing: bool,
+        text: string,
+        reply-to-msg-id: option<s32>,
+        timestamp: s64,
+    }
+
+    record command-invocation {
+        command: string,
+        alias-used: string,
+        prefix-used: string,
+        raw-args: string,
+        args: list<string>,
+        flags-json: string,
+        stdin: option<string>,
+        simple: bool,
+        piped: bool,
+        message: incoming-message,
+    }
+
+    record callback-event {
+        session-id: string,
+        callback-id: string,
+        payload: string,
+        user-id: s64,
+        chat-id: option<s64>,
+        message-id: option<s32>,
+        is-inline: bool,
+        inline-message-id: option<string>,
+    }
+
+    record inline-query-event {
+        query-id: s64,
+        user-id: s64,
+        query: string,
+        offset: string,
+        chat-type: option<string>,
+    }
+
+    record send-options {
+        reply-to: option<s32>,
+        parse-html: bool,
+        disable-preview: bool,
+        silent: bool,
+    }
+
+    record sent-message {
+        chat-id: s64,
+        message-id: s32,
+    }
+
+    record http-header {
+        name: string,
+        value: string,
+    }
+
+    record http-request {
+        method: string,
+        url: string,
+        headers: list<http-header>,
+        body: option<list<u8>>,
+        timeout-ms: option<u32>,
+    }
+
+    record http-response {
+        status: u16,
+        headers: list<http-header>,
+        body: list<u8>,
+    }
+
+    record plugin-error {
+        code: string,
+        message: string,
+    }
+}
+
+/// Host capabilities exposed to WASM plugins (enforced by xiks-core capability guard).
+interface host {
+    use types.{
+        log-level,
+        send-options,
+        sent-message,
+        http-request,
+        http-response,
+        plugin-error,
+    };
+
+    /// Emit a structured log entry attributed to this module.
+    log: func(level: log-level, message: string);
+
+    /// Module-namespaced persistent key-value storage (JSON-encoded values).
+    storage-get: func(key: string) -> result<option<string>, plugin-error>;
+    storage-set: func(key: string, value-json: string) -> result<_, plugin-error>;
+    storage-delete: func(key: string) -> result<bool, plugin-error>;
+    storage-keys: func(prefix: option<string>) -> result<list<string>, plugin-error>;
+
+    /// Read a module configuration value (JSON-encoded) or core preference (lang, prefix, theme).
+    config-get: func(key: string) -> result<option<string>, plugin-error>;
+    core-info-json: func() -> string;
+
+    /// Telegram messaging operations (capability-checked).
+    telegram-send: func(chat-id: s64, text: string, opts: send-options) -> result<sent-message, plugin-error>;
+    telegram-edit: func(chat-id: s64, message-id: s32, text: string, opts: send-options) -> result<_, plugin-error>;
+    telegram-delete: func(chat-id: s64, message-ids: list<s32>, revoke: bool) -> result<_, plugin-error>;
+
+    /// Write output to virtual stdout stream (feeds pipes or answers cleanly when final).
+    io-write: func(text: string, parse-html: bool);
+
+    /// High-level declarative UI engine (renders inline form or styled fallback card).
+    ui-send-view: func(chat-id: s64, reply-to: option<s32>, view-json: string) -> result<string, plugin-error>;
+    ui-edit-view: func(session-id: string, view-json: string) -> result<_, plugin-error>;
+    ui-answer-callback: func(callback-id: string, text: option<string>, alert: bool) -> result<_, plugin-error>;
+    ui-answer-inline: func(query-id: s64, results-json: string, cache-time: u32, is-personal: bool) -> result<_, plugin-error>;
+
+    /// Outbound HTTP fetch (requires `network` capability).
+    http-fetch: func(req: http-request) -> result<http-response, plugin-error>;
+}
+
+/// World implemented by every Xiks WASM plugin component.
+world plugin {
+    import host;
+
+    use types.{
+        command-invocation,
+        incoming-message,
+        callback-event,
+        inline-query-event,
+        plugin-error,
+    };
+
+    /// Return serialized xiks_types::ModuleManifest JSON.
+    export manifest-json: func() -> string;
+
+    /// Lifecycle hooks.
+    export on-load: func() -> result<_, plugin-error>;
+    export on-unload: func() -> result<_, plugin-error>;
+    export on-config-changed: func(key: string, value-json: string) -> result<_, plugin-error>;
+
+    /// Event handlers.
+    export on-command: func(inv: command-invocation) -> result<_, plugin-error>;
+    export on-watcher: func(msg: incoming-message) -> result<_, plugin-error>;
+    export on-callback: func(cb: callback-event) -> result<_, plugin-error>;
+    export on-inline-query: func(iq: inline-query-event) -> result<_, plugin-error>;
+    export on-tick: func(loop-name: string) -> result<_, plugin-error>;
+}

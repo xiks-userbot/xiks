@@ -1,0 +1,14 @@
+[package]
+name = "xiks-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ergonomic Rust SDK for building Xiks WebAssembly Component Model (wasm32-wasip2) userbot plugins"
+include = ["src/**", "wit/**", "Cargo.toml"]
+
+[dependencies]
+xiks-types = { version = "0.1.0", path = "../xiks-types" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wit-bindgen.workspace = true
