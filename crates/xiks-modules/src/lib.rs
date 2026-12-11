@@ -2244,4 +2244,138 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn help_and_config_studio_navigation_separates_studio_root_and_module_list() {
+        let storage = Storage::open_in_memory().unwrap();
+        let tg = Arc::new(MemoryTelegramGateway::new(true));
+        let core = XiksCore::boot(
+            storage,
+            CoreInfo {
+                owner_id: 1,
+                inline_bot_username: Some("xiks_bot".into()),
+                ..Default::default()
+            },
+            tg.clone(),
+        )
+        .unwrap();
+        register_builtin_modules(&core.registry).await.unwrap();
+
+        let button_payload = |token: &str, needle: &str| -> String {
+            let compiled = core.ui.prepare_inline_session_result(token).unwrap();
+            compiled
+                .rows
+                .iter()
+                .flatten()
+                .find(|b| b.text.contains(needle))
+                .and_then(|b| match &b.action {
+                    CompiledButtonAction::CallbackData(d) => Some(d.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    let labels: Vec<&str> = compiled
+                        .rows
+                        .iter()
+                        .flatten()
+                        .map(|b| b.text.as_str())
+                        .collect();
+                    panic!("missing button containing '{needle}' in {:?}", labels);
+                })
+        };
+        let click = |cb_id: &str, payload: String| {
+            let dispatcher = core.dispatcher.clone();
+            let cb_id = cb_id.to_string();
+            async move {
+                dispatcher
+                    .dispatch_callback(CallbackEvent {
+                        session_id: String::new(),
+                        callback_id: cb_id,
+                        payload,
+                        user_id: 1,
+                        chat_id: None,
+                        message_id: None,
+                        is_inline: true,
+                        inline_message_id: Some("im_nav".into()),
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // 1. Open `.help core.config` -> module detail shows "Список модулей" & "Настроить".
+        core.dispatcher
+            .dispatch_message(IncomingMessage {
+                chat_id: 77,
+                chat_kind: ChatKind::Private,
+                chat_title: None,
+                message_id: 1,
+                sender_id: Some(1),
+                sender_name: Some("Owner".into()),
+                sender_username: None,
+                is_outgoing: true,
+                text: ".help core.config".into(),
+                reply_to_msg_id: None,
+                timestamp: 10,
+            })
+            .await
+            .unwrap();
+        let token = tg
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|c| match c {
+                RecordedTelegramCall::SendInline { token, .. } => Some(token.clone()),
+                _ => None,
+            })
+            .expect("expected inline help view");
+
+        let _ = button_payload(&token, "Список модулей");
+        let configure_btn = button_payload(&token, "Настроить");
+
+        // 2. Click "Настроить" -> enters `Настройки • core.config` with separated nav buttons:
+        //    - Главное меню Config Studio (`OpenConfig { module_id: None }`)
+        //    - К модулю (`OpenHelp { module_id: Some("core.config") }`)
+        //    - Список модулей (`OpenHelp { module_id: None }`)
+        click("cb_cfg", configure_btn).await;
+        let fields_view = core.ui.prepare_inline_session_result(&token).unwrap();
+        assert!(fields_view.content.text.contains("Настройки • core.config"));
+        assert!(
+            !fields_view
+                .rows
+                .iter()
+                .flatten()
+                .any(|b| b.text.contains("Все модули"))
+        );
+        let studio_root_btn = button_payload(&token, "Главное меню Config Studio");
+        let _ = button_payload(&token, "К модулю");
+        let _ = button_payload(&token, "Список модулей");
+
+        // 3. Click "Главное меню Config Studio" -> opens Config Studio root with "Список модулей".
+        click("cb_studio", studio_root_btn).await;
+        let studio_view = core.ui.prepare_inline_session_result(&token).unwrap();
+        assert!(studio_view.content.text.contains("Config Studio"));
+        let to_modules_btn = button_payload(&token, "Список модулей");
+
+        // 4. Click "Список модулей" -> returns to Help catalog ("Каталог модулей").
+        click("cb_mods", to_modules_btn).await;
+        let help_list_view = core.ui.prepare_inline_session_result(&token).unwrap();
+        assert!(help_list_view.content.text.contains("Каталог модулей"));
+
+        // 5. Click "Закрыть" -> deletes the UI message instead of leaving "Меню закрыто".
+        let close_btn = button_payload(&token, "✖");
+        let mark = tg.calls.lock().unwrap().len();
+        click("cb_close", close_btn).await;
+        let calls = tg.calls.lock().unwrap();
+        let after_close = &calls[mark..];
+        assert!(after_close.iter().any(|c| matches!(
+            c,
+            RecordedTelegramCall::Delete { chat_id: 77, message_ids } if !message_ids.is_empty()
+        )));
+        assert!(
+            !after_close
+                .iter()
+                .any(|c| matches!(c, RecordedTelegramCall::EditInline { .. }))
+        );
+    }
 }

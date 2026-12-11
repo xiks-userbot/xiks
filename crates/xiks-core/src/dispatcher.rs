@@ -236,6 +236,8 @@ impl Dispatcher {
             self.ui
                 .bind_inline_message_id(&session.id, inline_id.clone());
         }
+        self.ui
+            .bind_message_ref(&session.id, cb.chat_id, cb.message_id);
         cb.session_id = session.id.clone();
 
         match action {
@@ -297,8 +299,8 @@ impl Dispatcher {
     ) -> Result<()> {
         match builtin {
             BuiltinAction::Close => {
-                self.ui.close_session(session_id).await?;
                 let _ = self.ui.answer_callback(&cb.callback_id, None, false).await;
+                self.ui.close_session(session_id).await?;
             }
             BuiltinAction::Refresh => {
                 self.ui.edit_view(session_id, current_view.clone()).await?;

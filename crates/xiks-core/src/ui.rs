@@ -184,7 +184,9 @@ impl UiEngine {
                             .delete_messages(chat_id, &[outgoing_id], true)
                             .await;
                     }
-                    self.update_session_message_ref(&session_id, Some(sent.message_id), None);
+                    if sent.message_id > 0 {
+                        self.update_session_message_ref(&session_id, Some(sent.message_id), None);
+                    }
                     return Ok(session_id);
                 }
             }
@@ -266,27 +268,61 @@ impl UiEngine {
     pub async fn close_session(&self, session_id: &str) -> Result<()> {
         let sess = {
             let mut guard = self.state.write().expect("ui state lock");
+            guard.tokens.retain(|_, target| match target {
+                TokenTarget::Button {
+                    session_id: sid, ..
+                } => sid != session_id,
+            });
             guard.sessions.remove(session_id)
         };
         let Some(sess) = sess else {
             return Ok(());
         };
-        let closed = self.render_closed_notice();
+        // Delete the UI message when chat + message_id are known (including inline menus sent via SendInlineBotResult).
+        if sess.chat_id != 0
+            && let Some(msg_id) = sess.message_id.filter(|id| *id > 0)
+            && self
+                .telegram
+                .delete_messages(sess.chat_id, &[msg_id], true)
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
+        // Pure inline query messages opened without a chat message_id cannot be deleted via Bot API;
+        // fall back to clearing the buttons and showing a compact closed notice.
         if let Some(inline_id) = sess.inline_message_id {
+            let closed = self.render_closed_notice();
             self.telegram
                 .edit_inline_message(&inline_id, &closed, &[])
                 .await?;
-        } else if let Some(msg_id) = sess.message_id {
-            let _ = self
-                .telegram
-                .delete_messages(sess.chat_id, &[msg_id], true)
-                .await;
         }
         Ok(())
     }
 
     pub fn bind_inline_message_id(&self, session_id: &str, inline_message_id: String) {
         self.update_session_message_ref(session_id, None, Some(inline_message_id));
+    }
+
+    pub fn bind_message_ref(
+        &self,
+        session_id: &str,
+        chat_id: Option<i64>,
+        message_id: Option<i32>,
+    ) {
+        let mut guard = self.state.write().expect("ui state lock");
+        if let Some(sess) = guard.sessions.get_mut(session_id) {
+            if sess.chat_id == 0
+                && let Some(cid) = chat_id.filter(|id| *id != 0)
+            {
+                sess.chat_id = cid;
+            }
+            if sess.message_id.is_none()
+                && let Some(mid) = message_id.filter(|id| *id > 0)
+            {
+                sess.message_id = Some(mid);
+            }
+        }
     }
 
     pub fn prepare_inline_session_result(&self, query: &str) -> Option<CompiledInlineResult> {

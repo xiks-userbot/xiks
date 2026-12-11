@@ -114,7 +114,7 @@ impl CoreHelpModule {
             per_page: 8,
             extra_rows: vec![vec![
                 UiButton::builtin(
-                    "⚙️ Настройки (.cfg)",
+                    "⚙️ Config Studio (.cfg)",
                     BuiltinAction::OpenConfig {
                         module_id: None,
                         key: None,
@@ -211,7 +211,7 @@ impl CoreHelpModule {
         }
         rows.push(vec![
             UiButton::builtin(
-                "◀️ Все модули",
+                "◀️ Список модулей",
                 BuiltinAction::OpenHelp {
                     module_id: None,
                     page: 0,

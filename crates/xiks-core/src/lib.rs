@@ -511,4 +511,120 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn close_button_deletes_inline_message_and_falls_back_when_orphan() {
+        let storage = Storage::open_in_memory().unwrap();
+        let tg = Arc::new(MemoryTelegramGateway::new(true));
+        let core = XiksCore::boot(
+            storage,
+            CoreInfo {
+                owner_id: 10,
+                inline_bot_username: Some("xiks_bot".into()),
+                ..Default::default()
+            },
+            tg.clone(),
+        )
+        .unwrap();
+
+        // 1. Inline menu sent via SendInlineBotResult has chat_id + message_id recorded:
+        //    clicking Close must delete that message instead of editing to "Меню закрыто".
+        let card = UiView::Card(xiks_types::CardView {
+            title: "Test Menu".into(),
+            status: xiks_types::CardStatus::Info,
+            description: Some(RichText::plain("Body")),
+            fields: Vec::new(),
+            collapsible_details: None,
+            rows: vec![vec![UiButton::builtin(
+                "✖️ Закрыть",
+                xiks_types::BuiltinAction::Close,
+            )]],
+        });
+        core.ui
+            .send_view("test.mod", 10, 500, None, None, card)
+            .await
+            .unwrap();
+
+        let token = tg
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|c| match c {
+                RecordedTelegramCall::SendInline { token, .. } => Some(token.clone()),
+                _ => None,
+            })
+            .expect("expected inline UI send");
+        let compiled = core.ui.prepare_inline_session_result(&token).unwrap();
+        let close_payload = match &compiled.rows[0][0].action {
+            CompiledButtonAction::CallbackData(d) => d.clone(),
+            _ => panic!("expected callback data"),
+        };
+
+        let mark = tg.calls.lock().unwrap().len();
+        core.dispatcher
+            .dispatch_callback(CallbackEvent {
+                session_id: String::new(),
+                callback_id: "cb_del".into(),
+                payload: close_payload,
+                user_id: 10,
+                chat_id: None,
+                message_id: None,
+                is_inline: true,
+                inline_message_id: Some("im_sent_1".into()),
+            })
+            .await
+            .unwrap();
+        {
+            let recent = &tg.calls.lock().unwrap()[mark..];
+            assert!(recent.iter().any(|c| matches!(
+                c,
+                RecordedTelegramCall::Delete { chat_id: 500, message_ids } if !message_ids.is_empty()
+            )));
+            assert!(
+                !recent
+                    .iter()
+                    .any(|c| matches!(c, RecordedTelegramCall::EditInline { .. }))
+            );
+        }
+
+        // 2. Pure inline query item (no chat_id / message_id) still degrades gracefully.
+        let compiled_iq = core.ui.compile_inline_results(
+            "test.mod",
+            10,
+            &[xiks_types::InlineResultItem {
+                id: "orphan".into(),
+                title: "Orphan".into(),
+                description: None,
+                thumb_url: None,
+                content: RichText::plain("Inline"),
+                rows: vec![vec![UiButton::builtin(
+                    "✖️ Закрыть",
+                    xiks_types::BuiltinAction::Close,
+                )]],
+            }],
+        );
+        let orphan_close = match &compiled_iq[0].rows[0][0].action {
+            CompiledButtonAction::CallbackData(d) => d.clone(),
+            _ => panic!("expected callback data"),
+        };
+        let mark = tg.calls.lock().unwrap().len();
+        core.dispatcher
+            .dispatch_callback(CallbackEvent {
+                session_id: String::new(),
+                callback_id: "cb_orphan".into(),
+                payload: orphan_close,
+                user_id: 10,
+                chat_id: None,
+                message_id: None,
+                is_inline: true,
+                inline_message_id: Some("im_orphan_1".into()),
+            })
+            .await
+            .unwrap();
+        assert!(tg.calls.lock().unwrap()[mark..].iter().any(|c| matches!(
+            c,
+            RecordedTelegramCall::EditInline { text, rows: 0, .. } if text.contains("Меню закрыто")
+        )));
+    }
 }

@@ -198,6 +198,13 @@ impl CoreConfigModule {
                     },
                 )
                 .with_style(ButtonStyle::Primary),
+                UiButton::builtin(
+                    "🧩 Список модулей",
+                    BuiltinAction::OpenHelp {
+                        module_id: None,
+                        page: 0,
+                    },
+                ),
             ]],
             columns: 2,
         }))
@@ -233,14 +240,32 @@ impl CoreConfigModule {
             items,
             page,
             per_page: 8,
-            extra_rows: vec![vec![UiButton::builtin(
-                "◀️ Все модули",
-                BuiltinAction::OpenConfig {
-                    module_id: None,
-                    key: None,
-                    page: 0,
-                },
-            )]],
+            extra_rows: vec![
+                vec![UiButton::builtin(
+                    "⚙️ Главное меню Config Studio",
+                    BuiltinAction::OpenConfig {
+                        module_id: None,
+                        key: None,
+                        page: 0,
+                    },
+                )],
+                vec![
+                    UiButton::builtin(
+                        "◀️ К модулю",
+                        BuiltinAction::OpenHelp {
+                            module_id: Some(module_id.to_string()),
+                            page: 0,
+                        },
+                    ),
+                    UiButton::builtin(
+                        "🧩 Список модулей",
+                        BuiltinAction::OpenHelp {
+                            module_id: None,
+                            page: 0,
+                        },
+                    ),
+                ],
+            ],
             columns: 2,
         }))
     }
@@ -274,14 +299,31 @@ impl CoreConfigModule {
                 },
             ),
             UiButton::builtin(
-                "◀️ Назад",
+                "◀️ Настройки модуля",
                 BuiltinAction::OpenConfig {
                     module_id: Some(module_id.to_string()),
                     key: None,
                     page: 0,
                 },
             ),
-            UiButton::builtin("✖️", BuiltinAction::Close).with_style(ButtonStyle::Danger),
+        ]);
+        rows.push(vec![
+            UiButton::builtin(
+                "⚙️ Config Studio",
+                BuiltinAction::OpenConfig {
+                    module_id: None,
+                    key: None,
+                    page: 0,
+                },
+            ),
+            UiButton::builtin(
+                "🧩 Список модулей",
+                BuiltinAction::OpenHelp {
+                    module_id: None,
+                    page: 0,
+                },
+            ),
+            UiButton::builtin("✖️ Закрыть", BuiltinAction::Close).with_style(ButtonStyle::Danger),
         ]);
 
         Ok(UiView::Form(FormView {

@@ -222,23 +222,23 @@ pub fn to_xiks_message(msg: &Message) -> IncomingMessage {
     }
 }
 
+fn extract_update_msg_id(upd: &tl::enums::Update) -> Option<i32> {
+    match upd {
+        tl::enums::Update::MessageId(m) => Some(m.id),
+        tl::enums::Update::NewMessage(m) => Some(m.message.id()),
+        tl::enums::Update::NewChannelMessage(m) => Some(m.message.id()),
+        _ => None,
+    }
+}
+
 pub fn extract_sent_msg_id(updates: &tl::enums::Updates) -> Option<i32> {
     match updates {
         tl::enums::Updates::UpdateShortSentMessage(u) => Some(u.id),
         tl::enums::Updates::UpdateShortMessage(u) => Some(u.id),
         tl::enums::Updates::UpdateShortChatMessage(u) => Some(u.id),
-        tl::enums::Updates::Updates(u) => u.updates.iter().find_map(|upd| match upd {
-            tl::enums::Update::MessageId(m) => Some(m.id),
-            tl::enums::Update::NewMessage(m) => Some(m.message.id()),
-            tl::enums::Update::NewChannelMessage(m) => Some(m.message.id()),
-            _ => None,
-        }),
-        tl::enums::Updates::Combined(u) => u.updates.iter().find_map(|upd| match upd {
-            tl::enums::Update::MessageId(m) => Some(m.id),
-            tl::enums::Update::NewMessage(m) => Some(m.message.id()),
-            tl::enums::Update::NewChannelMessage(m) => Some(m.message.id()),
-            _ => None,
-        }),
+        tl::enums::Updates::UpdateShort(u) => extract_update_msg_id(&u.update),
+        tl::enums::Updates::Updates(u) => u.updates.iter().find_map(extract_update_msg_id),
+        tl::enums::Updates::Combined(u) => u.updates.iter().find_map(extract_update_msg_id),
         _ => None,
     }
 }
