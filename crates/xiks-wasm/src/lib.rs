@@ -5,7 +5,10 @@ use tokio::sync::Mutex;
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
-use xiks_core::{CoreError, DynamicModuleLoader, HostBridge, HttpRequest, ModuleDriver, Result};
+use xiks_core::{
+    CoreError, DynamicModuleLoader, HostBridge, HttpRequest, ModuleDriver, Result, TermSnapshot,
+    TermSpawnOptions,
+};
 use xiks_types::{
     CallbackEvent, CommandInvocation, ConfigValue, IncomingMessage, InlineQueryEvent,
     InlineResultItem, ModuleManifest, ModuleSourceKind, SendOptions, UiView, parse_telegram_html,
@@ -292,6 +295,198 @@ impl wit_host::Host for PluginState {
             xiks_types::RichText::plain(text)
         };
         host.write_stdout(content);
+    }
+
+    async fn telegram_send_document(
+        &mut self,
+        chat_id: i64,
+        file_name: String,
+        data: Vec<u8>,
+        caption: Option<String>,
+        opts: wit_types::SendOptions,
+    ) -> std::result::Result<wit_types::SentMessage, wit_types::PluginError> {
+        let host = self.require_host()?.clone();
+        let cap = caption
+            .map(|c| {
+                if opts.parse_html {
+                    parse_telegram_html(&c)
+                } else {
+                    xiks_types::RichText::plain(c)
+                }
+            })
+            .unwrap_or_else(|| xiks_types::RichText::plain(""));
+        let send_opts = SendOptions {
+            reply_to: opts.reply_to,
+            parse_html: opts.parse_html,
+            disable_preview: opts.disable_preview,
+            silent: opts.silent,
+        };
+        let sent = host
+            .telegram_send_document(chat_id, &file_name, data, &cap, send_opts)
+            .await
+            .map_err(map_core_err)?;
+        Ok(wit_types::SentMessage {
+            chat_id: sent.chat_id,
+            message_id: sent.message_id,
+        })
+    }
+
+    async fn ui_capture_input(
+        &mut self,
+        chat_id: i64,
+        user_id: i64,
+        ui_session_id: String,
+        callback_id: String,
+        delete_reply: bool,
+    ) -> std::result::Result<(), wit_types::PluginError> {
+        let host = self.require_host()?;
+        host.ui_capture_input(chat_id, user_id, &ui_session_id, &callback_id, delete_reply)
+            .map_err(map_core_err)
+    }
+
+    async fn ui_cancel_input(
+        &mut self,
+        chat_id: i64,
+        user_id: i64,
+    ) -> std::result::Result<bool, wit_types::PluginError> {
+        let host = self.require_host()?;
+        host.ui_cancel_input(chat_id, user_id).map_err(map_core_err)
+    }
+
+    async fn ui_has_input_capture(
+        &mut self,
+        chat_id: i64,
+        user_id: i64,
+    ) -> std::result::Result<bool, wit_types::PluginError> {
+        let host = self.require_host()?;
+        host.ui_has_input_capture(chat_id, user_id)
+            .map_err(map_core_err)
+    }
+
+    async fn term_spawn(
+        &mut self,
+        opts: wit_types::TermSpawnOptions,
+    ) -> std::result::Result<wit_types::TermSnapshot, wit_types::PluginError> {
+        let host = self.require_host()?;
+        let snap = host
+            .term_spawn(TermSpawnOptions {
+                command: opts.command,
+                shell: opts.shell,
+                cwd: opts.cwd,
+                cols: opts.cols,
+                rows: opts.rows,
+            })
+            .map_err(map_core_err)?;
+        Ok(to_wit_term_snapshot(snap))
+    }
+
+    async fn term_snapshot_get(
+        &mut self,
+        term_id: String,
+        max_lines: Option<u32>,
+    ) -> std::result::Result<wit_types::TermSnapshot, wit_types::PluginError> {
+        let host = self.require_host()?;
+        let snap = host
+            .term_snapshot(&term_id, max_lines.map(|n| n as usize))
+            .map_err(map_core_err)?;
+        Ok(to_wit_term_snapshot(snap))
+    }
+
+    async fn term_scrollback(
+        &mut self,
+        term_id: String,
+        max_bytes: Option<u32>,
+    ) -> std::result::Result<String, wit_types::PluginError> {
+        let host = self.require_host()?;
+        host.term_scrollback(&term_id, max_bytes.map(|n| n as usize))
+            .map_err(map_core_err)
+    }
+
+    async fn term_write(
+        &mut self,
+        term_id: String,
+        data: Vec<u8>,
+    ) -> std::result::Result<(), wit_types::PluginError> {
+        let host = self.require_host()?;
+        host.term_write(&term_id, &data).map_err(map_core_err)
+    }
+
+    async fn term_signal(
+        &mut self,
+        term_id: String,
+        signal: String,
+    ) -> std::result::Result<(), wit_types::PluginError> {
+        let host = self.require_host()?;
+        host.term_signal(&term_id, &signal).map_err(map_core_err)
+    }
+
+    async fn term_resize(
+        &mut self,
+        term_id: String,
+        cols: u16,
+        rows: u16,
+    ) -> std::result::Result<(), wit_types::PluginError> {
+        let host = self.require_host()?;
+        host.term_resize(&term_id, cols, rows).map_err(map_core_err)
+    }
+
+    async fn term_wait(
+        &mut self,
+        term_id: String,
+        timeout_ms: u32,
+    ) -> std::result::Result<wit_types::TermSnapshot, wit_types::PluginError> {
+        let host = self.require_host()?.clone();
+        let snap = host
+            .term_wait(&term_id, timeout_ms)
+            .await
+            .map_err(map_core_err)?;
+        Ok(to_wit_term_snapshot(snap))
+    }
+
+    async fn term_close(
+        &mut self,
+        term_id: String,
+        kill_running: bool,
+    ) -> std::result::Result<bool, wit_types::PluginError> {
+        let host = self.require_host()?;
+        host.term_close(&term_id, kill_running)
+            .map_err(map_core_err)
+    }
+
+    async fn term_list(
+        &mut self,
+    ) -> std::result::Result<Vec<wit_types::TermSnapshot>, wit_types::PluginError> {
+        let host = self.require_host()?;
+        let list = host.term_list().map_err(map_core_err)?;
+        Ok(list.into_iter().map(to_wit_term_snapshot).collect())
+    }
+
+    async fn term_bind_ui(
+        &mut self,
+        term_id: String,
+        ui_session_id: String,
+    ) -> std::result::Result<(), wit_types::PluginError> {
+        let host = self.require_host()?;
+        host.term_bind_ui(&term_id, ui_session_id)
+            .map_err(map_core_err)
+    }
+}
+
+fn to_wit_term_snapshot(snap: TermSnapshot) -> wit_types::TermSnapshot {
+    wit_types::TermSnapshot {
+        id: snap.id,
+        shell: snap.shell,
+        cwd: snap.cwd,
+        command: snap.command,
+        running: snap.running,
+        exit_code: snap.exit_code,
+        cols: snap.cols,
+        rows: snap.rows,
+        screen: snap.screen,
+        scrollback_lines: snap.scrollback_lines,
+        pid: snap.pid,
+        seq: snap.seq,
+        elapsed_ms: snap.elapsed_ms,
     }
 }
 

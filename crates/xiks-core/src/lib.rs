@@ -8,6 +8,7 @@ pub mod rust_builder;
 pub mod security;
 pub mod storage;
 pub mod telegram;
+pub mod terminal;
 pub mod ui;
 
 pub use config::ConfigManager;
@@ -23,7 +24,11 @@ pub use telegram::{
     CompiledButton, CompiledButtonAction, CompiledInlineResult, MemoryTelegramGateway,
     RecordedTelegramCall, TelegramGateway,
 };
-pub use ui::{PendingPrompt, UiEngine, UiSession, render_text_with_theme, render_with_theme};
+pub use terminal::{TermSnapshot, TermSpawnOptions, TerminalManager};
+pub use ui::{
+    PendingPrompt, PendingPromptKind, UiEngine, UiSession, render_text_with_theme,
+    render_with_theme,
+};
 
 use std::sync::Arc;
 use xiks_types::CoreInfo;
@@ -34,6 +39,7 @@ pub struct XiksCore {
     pub config: ConfigManager,
     pub security: SecurityManager,
     pub ui: UiEngine,
+    pub terminal: TerminalManager,
     pub registry: Arc<ModuleRegistry>,
     pub dispatcher: Arc<Dispatcher>,
 }
@@ -54,6 +60,7 @@ impl XiksCore {
             ui.clone(),
             Arc::clone(&telegram),
         );
+        let terminal = registry.terminal().clone();
         let dispatcher = Arc::new(Dispatcher::new(
             config.clone(),
             security.clone(),
@@ -65,6 +72,7 @@ impl XiksCore {
             config,
             security,
             ui,
+            terminal,
             registry,
             dispatcher,
         })
@@ -627,5 +635,204 @@ mod tests {
             c,
             RecordedTelegramCall::EditInline { text, rows: 0, .. } if text.contains("Меню закрыто")
         )));
+    }
+
+    #[tokio::test]
+    async fn terminal_input_capture_and_live_ui_binding_work_end_to_end() {
+        #[derive(serde::Deserialize)]
+        struct CbData {
+            id: String,
+            payload: String,
+        }
+
+        struct LiveTermStub {
+            manifest: ModuleManifest,
+            ticks: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl ModuleDriver for LiveTermStub {
+            fn manifest(&self) -> &ModuleManifest {
+                &self.manifest
+            }
+
+            async fn on_command(&self, host: &HostBridge, inv: &CommandInvocation) -> Result<()> {
+                let shell = if cfg!(windows) { "cmd.exe" } else { "sh" };
+                let snap = host.term_spawn(TermSpawnOptions {
+                    shell: Some(shell.into()),
+                    ..Default::default()
+                })?;
+                let ui_sid = host
+                    .emit_view(
+                        inv,
+                        UiView::Card(xiks_types::CardView {
+                            title: snap.id.clone(),
+                            status: xiks_types::CardStatus::Warning,
+                            description: Some(RichText::plain(snap.screen)),
+                            fields: Vec::new(),
+                            collapsible_details: None,
+                            rows: vec![vec![UiButton::callback("stdin", "arm", &snap.id)]],
+                        }),
+                    )
+                    .await?;
+                host.term_bind_ui(&snap.id, ui_sid)?;
+                Ok(())
+            }
+
+            async fn on_tick(&self, host: &HostBridge, loop_name: &str) -> Result<()> {
+                self.ticks.lock().unwrap().push(loop_name.to_string());
+                if let Some(tid) = loop_name.strip_prefix("term:") {
+                    let _ = host.term_snapshot(tid, None)?;
+                }
+                Ok(())
+            }
+
+            async fn on_callback(&self, host: &HostBridge, cb: &CallbackEvent) -> Result<()> {
+                let parsed: CbData = serde_json::from_str(&cb.payload)?;
+                match parsed.id.as_str() {
+                    "arm" => {
+                        host.ui_capture_input(
+                            cb.chat_id.unwrap_or(50),
+                            cb.user_id,
+                            &cb.session_id,
+                            &format!("tin:{}", parsed.payload),
+                            true,
+                        )?;
+                    }
+                    other if other.starts_with("tin:") => {
+                        let tid = &other[4..];
+                        let mut line = parsed.payload;
+                        line.push('\r');
+                        host.term_write(tid, line.as_bytes())?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut manifest = ModuleManifest::new("test.live_term", "LiveTerm", "0.1.0");
+        manifest.capabilities = CapabilitySet::from_caps([
+            Capability::HostControl,
+            Capability::InlineUi,
+            Capability::TelegramMutate,
+            Capability::TelegramSend,
+        ]);
+        manifest.commands = vec![CommandSpec::new("sh", "Run")];
+        let ticks = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let storage = Storage::open_in_memory().unwrap();
+        let tg = Arc::new(MemoryTelegramGateway::new(true));
+        let core = XiksCore::boot(
+            storage,
+            CoreInfo {
+                owner_id: 1,
+                inline_bot_username: Some("xiks_bot".into()),
+                ..Default::default()
+            },
+            tg.clone(),
+        )
+        .unwrap();
+        core.registry
+            .register_module(
+                Arc::new(LiveTermStub {
+                    manifest,
+                    ticks: Arc::clone(&ticks),
+                }),
+                "builtin".into(),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+
+        core.dispatcher
+            .dispatch_message(IncomingMessage {
+                chat_id: 50,
+                chat_kind: ChatKind::Private,
+                chat_title: None,
+                message_id: 1,
+                sender_id: Some(1),
+                sender_name: Some("Owner".into()),
+                sender_username: None,
+                is_outgoing: true,
+                text: ".sh".into(),
+                reply_to_msg_id: None,
+                timestamp: 1,
+            })
+            .await
+            .unwrap();
+
+        let token = tg
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|c| match c {
+                RecordedTelegramCall::SendInline { token, .. } => Some(token.clone()),
+                _ => None,
+            })
+            .expect("expected terminal inline session");
+        let compiled = core.ui.prepare_inline_session_result(&token).unwrap();
+        let arm_payload = match &compiled.rows[0][0].action {
+            CompiledButtonAction::CallbackData(d) => d.clone(),
+            _ => panic!("expected callback data"),
+        };
+
+        core.dispatcher
+            .dispatch_callback(CallbackEvent {
+                session_id: String::new(),
+                callback_id: "cb_arm".into(),
+                payload: arm_payload,
+                user_id: 1,
+                chat_id: Some(50),
+                message_id: None,
+                is_inline: true,
+                inline_message_id: Some("im_term".into()),
+            })
+            .await
+            .unwrap();
+        assert!(core.ui.has_pending_prompt(50, 1, "test.live_term"));
+
+        let mark = tg.calls.lock().unwrap().len();
+        core.dispatcher
+            .dispatch_message(IncomingMessage {
+                chat_id: 50,
+                chat_kind: ChatKind::Private,
+                chat_title: None,
+                message_id: 77,
+                sender_id: Some(1),
+                sender_name: Some("Owner".into()),
+                sender_username: None,
+                is_outgoing: true,
+                text: "echo CAPTURED_STDIN_OK".into(),
+                reply_to_msg_id: None,
+                timestamp: 2,
+            })
+            .await
+            .unwrap();
+        assert!(tg.calls.lock().unwrap()[mark..].iter().any(|c| matches!(
+            c,
+            RecordedTelegramCall::Delete { chat_id: 50, message_ids } if message_ids.contains(&77)
+        )));
+
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let snaps = core.terminal.list("test.live_term");
+        assert_eq!(snaps.len(), 1);
+        let updated = core
+            .terminal
+            .snapshot("test.live_term", &snaps[0].id, None)
+            .unwrap();
+        assert!(
+            updated.screen.contains("CAPTURED_STDIN_OK"),
+            "screen was: {:?}",
+            updated.screen
+        );
+        assert!(
+            !ticks.lock().unwrap().is_empty(),
+            "expected term_bind_ui to emit on_tick updates"
+        );
+
+        core.terminal.cleanup_module("test.live_term");
     }
 }

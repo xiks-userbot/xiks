@@ -235,10 +235,11 @@ impl TelegramGateway for GrammersGateway {
         message_id: i32,
         content: &RichText,
         opts: SendOptions,
-        rows: Option<&[Vec<CompiledButton>]>,
+        _rows: Option<&[Vec<CompiledButton>]>,
     ) -> Result<()> {
         let peer = self.resolve_peer_ref(chat_id).await?;
-        let input = to_input_message(content, opts, rows);
+        // MTProto user accounts cannot attach `ReplyInlineMarkup` in `messages.editMessage`.
+        let input = to_input_message(content, opts, None);
         self.user_client
             .edit_message(peer, message_id, input)
             .await

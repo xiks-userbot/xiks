@@ -100,6 +100,30 @@ interface types {
         code: string,
         message: string,
     }
+
+    record term-spawn-options {
+        command: option<string>,
+        shell: option<string>,
+        cwd: option<string>,
+        cols: u16,
+        rows: u16,
+    }
+
+    record term-snapshot {
+        id: string,
+        shell: string,
+        cwd: string,
+        command: option<string>,
+        running: bool,
+        exit-code: option<s32>,
+        cols: u16,
+        rows: u16,
+        screen: string,
+        scrollback-lines: u32,
+        pid: option<u32>,
+        seq: u64,
+        elapsed-ms: u64,
+    }
 }
 
 /// Host capabilities exposed to WASM plugins (enforced by xiks-core capability guard).
@@ -111,6 +135,8 @@ interface host {
         http-request,
         http-response,
         plugin-error,
+        term-spawn-options,
+        term-snapshot,
     };
 
     /// Emit a structured log entry attributed to this module.
@@ -142,6 +168,26 @@ interface host {
 
     /// Outbound HTTP fetch (requires `network` capability).
     http-fetch: func(req: http-request) -> result<http-response, plugin-error>;
+
+    /// Send a file/document attachment from bytes to a chat (requires `telegram-send`).
+    telegram-send-document: func(chat-id: s64, file-name: string, data: list<u8>, caption: option<string>, opts: send-options) -> result<sent-message, plugin-error>;
+
+    /// Capture next message from `(chat-id, user-id)` and deliver it as an `on-callback` event.
+    ui-capture-input: func(chat-id: s64, user-id: s64, ui-session-id: string, callback-id: string, delete-reply: bool) -> result<_, plugin-error>;
+    ui-cancel-input: func(chat-id: s64, user-id: s64) -> result<bool, plugin-error>;
+    ui-has-input-capture: func(chat-id: s64, user-id: s64) -> result<bool, plugin-error>;
+
+    /// Interactive host PTY terminal operations (requires `host-control`).
+    term-spawn: func(opts: term-spawn-options) -> result<term-snapshot, plugin-error>;
+    term-snapshot-get: func(term-id: string, max-lines: option<u32>) -> result<term-snapshot, plugin-error>;
+    term-scrollback: func(term-id: string, max-bytes: option<u32>) -> result<string, plugin-error>;
+    term-write: func(term-id: string, data: list<u8>) -> result<_, plugin-error>;
+    term-signal: func(term-id: string, signal: string) -> result<_, plugin-error>;
+    term-resize: func(term-id: string, cols: u16, rows: u16) -> result<_, plugin-error>;
+    term-wait: func(term-id: string, timeout-ms: u32) -> result<term-snapshot, plugin-error>;
+    term-close: func(term-id: string, kill-running: bool) -> result<bool, plugin-error>;
+    term-list: func() -> result<list<term-snapshot>, plugin-error>;
+    term-bind-ui: func(term-id: string, ui-session-id: string) -> result<_, plugin-error>;
 }
 
 /// World implemented by every Xiks WASM plugin component.

@@ -3,13 +3,14 @@ use crate::error::{CoreError, Result};
 use crate::security::SecurityManager;
 use crate::storage::{ModuleRecord, Storage};
 use crate::telegram::TelegramGateway;
-use crate::ui::UiEngine;
+use crate::terminal::{TermSnapshot, TermSpawnOptions, TerminalManager};
+use crate::ui::{PendingPrompt, PendingPromptKind, UiEngine};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use xiks_types::{
     CallbackEvent, Capability, CapabilitySet, CommandInvocation, CommandSpec, ConfigValue,
@@ -119,11 +120,13 @@ pub struct HostBridge {
     ui: UiEngine,
     telegram: Arc<dyn TelegramGateway>,
     http: reqwest::Client,
+    terminal: TerminalManager,
     registry: Option<Arc<ModuleRegistry>>,
     io_capture: Option<Arc<IoCapture>>,
 }
 
 impl HostBridge {
+    #[allow(clippy::too_many_arguments)]
     pub fn for_module(
         module_id: impl Into<String>,
         storage: Storage,
@@ -132,6 +135,7 @@ impl HostBridge {
         ui: UiEngine,
         telegram: Arc<dyn TelegramGateway>,
         http: reqwest::Client,
+        terminal: TerminalManager,
         registry: Option<Arc<ModuleRegistry>>,
     ) -> Self {
         Self {
@@ -142,6 +146,7 @@ impl HostBridge {
             ui,
             telegram,
             http,
+            terminal,
             registry,
             io_capture: None,
         }
@@ -484,6 +489,102 @@ impl HostBridge {
             .await
     }
 
+    pub fn ui_capture_input(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        ui_session_id: &str,
+        callback_id: &str,
+        delete_reply: bool,
+    ) -> Result<()> {
+        self.require(Capability::InlineUi)?;
+        if delete_reply {
+            self.require(Capability::TelegramMutate)?;
+        }
+        self.ui.set_pending_prompt(PendingPrompt {
+            user_id,
+            chat_id,
+            module_id: self.module_id.clone(),
+            kind: PendingPromptKind::ModuleInput {
+                callback_id: callback_id.to_string(),
+                delete_reply,
+            },
+            ui_session_id: ui_session_id.to_string(),
+            prompt_message_id: None,
+            created_at: Instant::now(),
+        });
+        Ok(())
+    }
+
+    pub fn ui_cancel_input(&self, chat_id: i64, user_id: i64) -> Result<bool> {
+        self.require(Capability::InlineUi)?;
+        Ok(self
+            .ui
+            .clear_pending_prompt(chat_id, user_id, &self.module_id))
+    }
+
+    pub fn ui_has_input_capture(&self, chat_id: i64, user_id: i64) -> Result<bool> {
+        self.require(Capability::InlineUi)?;
+        Ok(self
+            .ui
+            .has_pending_prompt(chat_id, user_id, &self.module_id))
+    }
+
+    pub fn term_spawn(&self, opts: TermSpawnOptions) -> Result<TermSnapshot> {
+        self.require(Capability::HostControl)?;
+        self.terminal.spawn(&self.module_id, opts)
+    }
+
+    pub fn term_snapshot(&self, term_id: &str, max_lines: Option<usize>) -> Result<TermSnapshot> {
+        self.require(Capability::HostControl)?;
+        self.terminal.snapshot(&self.module_id, term_id, max_lines)
+    }
+
+    pub fn term_scrollback(&self, term_id: &str, max_bytes: Option<usize>) -> Result<String> {
+        self.require(Capability::HostControl)?;
+        self.terminal
+            .scrollback(&self.module_id, term_id, max_bytes)
+    }
+
+    pub fn term_write(&self, term_id: &str, data: &[u8]) -> Result<()> {
+        self.require(Capability::HostControl)?;
+        self.terminal.write(&self.module_id, term_id, data)
+    }
+
+    pub fn term_signal(&self, term_id: &str, signal: &str) -> Result<()> {
+        self.require(Capability::HostControl)?;
+        self.terminal.signal(&self.module_id, term_id, signal)
+    }
+
+    pub fn term_resize(&self, term_id: &str, cols: u16, rows: u16) -> Result<()> {
+        self.require(Capability::HostControl)?;
+        self.terminal.resize(&self.module_id, term_id, cols, rows)
+    }
+
+    pub async fn term_wait(&self, term_id: &str, timeout_ms: u32) -> Result<TermSnapshot> {
+        self.require(Capability::HostControl)?;
+        self.terminal
+            .wait(&self.module_id, term_id, timeout_ms)
+            .await
+    }
+
+    pub fn term_close(&self, term_id: &str, kill_running: bool) -> Result<bool> {
+        self.require(Capability::HostControl)?;
+        self.terminal.close(&self.module_id, term_id, kill_running)
+    }
+
+    pub fn term_list(&self) -> Result<Vec<TermSnapshot>> {
+        self.require(Capability::HostControl)?;
+        Ok(self.terminal.list(&self.module_id))
+    }
+
+    pub fn term_bind_ui(&self, term_id: &str, ui_session_id: String) -> Result<()> {
+        self.require(Capability::HostControl)?;
+        self.require(Capability::InlineUi)?;
+        self.terminal
+            .bind_ui(&self.module_id, term_id, ui_session_id, self.clone())
+    }
+
     pub async fn http_fetch(&self, req: HttpRequest) -> Result<HttpResponse> {
         self.require(Capability::Network)?;
         let method = req
@@ -600,6 +701,7 @@ pub struct ModuleRegistry {
     ui: UiEngine,
     telegram: Arc<dyn TelegramGateway>,
     http: reqwest::Client,
+    terminal: TerminalManager,
     modules: RwLock<BTreeMap<String, LoadedModule>>,
     command_index: RwLock<HashMap<String, (String, CommandSpec)>>,
     loaders: RwLock<Vec<Arc<dyn DynamicModuleLoader>>>,
@@ -621,6 +723,7 @@ impl ModuleRegistry {
             ui,
             telegram,
             http: reqwest::Client::new(),
+            terminal: TerminalManager::new(),
             modules: RwLock::new(BTreeMap::new()),
             command_index: RwLock::new(HashMap::new()),
             loaders: RwLock::new(Vec::new()),
@@ -628,6 +731,10 @@ impl ModuleRegistry {
         });
         *reg.self_ref.write().expect("self_ref lock") = Some(Arc::clone(&reg));
         reg
+    }
+
+    pub fn terminal(&self) -> &TerminalManager {
+        &self.terminal
     }
 
     pub fn register_loader(&self, loader: Arc<dyn DynamicModuleLoader>) {
@@ -706,6 +813,7 @@ impl ModuleRegistry {
             self.ui.clone(),
             Arc::clone(&self.telegram),
             self.http.clone(),
+            self.terminal.clone(),
             registry_arc,
         );
 
@@ -787,6 +895,7 @@ impl ModuleRegistry {
             let mut idx = self.command_index.write().expect("cmd idx lock");
             idx.retain(|_, (owner, _)| owner != module_id);
         }
+        self.terminal.cleanup_module(module_id);
         self.config.unregister_schema(module_id);
         let _ = self.storage.delete_module_record(module_id);
         removed.driver.on_unload(&removed.host).await

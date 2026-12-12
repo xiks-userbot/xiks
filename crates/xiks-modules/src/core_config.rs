@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use std::time::Instant;
-use xiks_core::{CoreError, HostBridge, ModuleDriver, PendingPrompt, Result};
+use xiks_core::{CoreError, HostBridge, ModuleDriver, PendingPrompt, PendingPromptKind, Result};
 use xiks_types::{
     ArgSpec, BuiltinAction, ButtonStyle, CallbackEvent, Capability, CapabilitySet, CardField,
     CardStatus, CardView, CommandAccessPolicy, CommandInvocation, CommandSpec, ConfigField,
@@ -1009,7 +1009,7 @@ impl ModuleDriver for CoreConfigModule {
                     user_id: cb.user_id,
                     chat_id: session_chat,
                     module_id,
-                    config_key: key,
+                    kind: PendingPromptKind::ConfigValue { config_key: key },
                     ui_session_id: cb.session_id.clone(),
                     prompt_message_id: Some(prompt_msg.message_id),
                     created_at: Instant::now(),

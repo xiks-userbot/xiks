@@ -18,11 +18,22 @@ const MAX_SESSIONS: usize = 1024;
 const PROMPT_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
+pub enum PendingPromptKind {
+    ConfigValue {
+        config_key: String,
+    },
+    ModuleInput {
+        callback_id: String,
+        delete_reply: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct PendingPrompt {
     pub user_id: i64,
     pub chat_id: i64,
     pub module_id: String,
-    pub config_key: String,
+    pub kind: PendingPromptKind,
     pub ui_session_id: String,
     pub prompt_message_id: Option<i32>,
     pub created_at: Instant,
@@ -254,6 +265,10 @@ impl UiEngine {
                 .sessions
                 .get_mut(session_id)
                 .ok_or_else(|| CoreError::Ui(format!("session '{session_id}' expired")))?;
+            if sess.rendered_text == rendered_text && sess.buttons == buttons {
+                sess.view = view;
+                return Ok(());
+            }
             sess.view = view;
             sess.rendered_text = rendered_text.clone();
             sess.buttons = buttons.clone();
@@ -423,6 +438,32 @@ impl UiEngine {
         } else {
             None
         }
+    }
+
+    pub fn clear_pending_prompt(&self, chat_id: i64, user_id: i64, module_id: &str) -> bool {
+        let mut guard = self.state.write().expect("ui state lock");
+        if guard
+            .prompts
+            .get(&(chat_id, user_id))
+            .is_some_and(|p| p.module_id == module_id)
+        {
+            guard.prompts.remove(&(chat_id, user_id));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn has_pending_prompt(&self, chat_id: i64, user_id: i64, module_id: &str) -> bool {
+        let mut guard = self.state.write().expect("ui state lock");
+        if let Some(prompt) = guard.prompts.get(&(chat_id, user_id)) {
+            if prompt.created_at.elapsed() > PROMPT_TTL {
+                guard.prompts.remove(&(chat_id, user_id));
+                return false;
+            }
+            return prompt.module_id == module_id;
+        }
+        false
     }
 
     pub async fn answer_smart(

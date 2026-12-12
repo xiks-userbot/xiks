@@ -227,6 +227,15 @@ impl ConnectedTelegram {
                                 }
                             });
                         }
+                        Ok(Update::InlineSend(inline_send)) => {
+                            if let Some(session_id) =
+                                inline_send.text().strip_prefix("xiks_ui:").map(str::trim)
+                                && let Some(msg_id) = inline_send.message_id()
+                            {
+                                let key = gw.track_inline_message_id(msg_id);
+                                disp_bot.ui().bind_inline_message_id(session_id, key);
+                            }
+                        }
                         Ok(Update::CallbackQuery(cb)) => {
                             let callback_id = gw.track_callback(cb.clone());
                             let data = String::from_utf8_lossy(cb.data()).to_string();

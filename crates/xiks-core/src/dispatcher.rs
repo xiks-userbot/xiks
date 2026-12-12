@@ -2,7 +2,7 @@ use crate::config::ConfigManager;
 use crate::error::Result;
 use crate::plugin::{IoCapture, ModuleRegistry};
 use crate::security::SecurityManager;
-use crate::ui::UiEngine;
+use crate::ui::{PendingPromptKind, UiEngine};
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,6 +21,10 @@ pub struct Dispatcher {
 }
 
 impl Dispatcher {
+    pub fn ui(&self) -> &UiEngine {
+        &self.ui
+    }
+
     pub fn new(
         config: ConfigManager,
         security: SecurityManager,
@@ -248,6 +252,12 @@ impl Dispatcher {
         self.ui
             .bind_message_ref(&session.id, cb.chat_id, cb.message_id);
         cb.session_id = session.id.clone();
+        if cb.chat_id.is_none() && session.chat_id != 0 {
+            cb.chat_id = Some(session.chat_id);
+        }
+        if cb.message_id.is_none() && session.message_id.is_some() {
+            cb.message_id = session.message_id;
+        }
 
         match action {
             UiButtonAction::Callback { id, payload } => {
@@ -385,62 +395,107 @@ impl Dispatcher {
         msg: &IncomingMessage,
         prompt: crate::ui::PendingPrompt,
     ) -> Result<()> {
-        if msg.text.trim().eq_ignore_ascii_case("cancel")
-            || msg.text.trim().eq_ignore_ascii_case("/cancel")
-        {
-            let _ = self
-                .ui
-                .answer_smart(
-                    msg.chat_id,
-                    msg.message_id,
-                    msg.is_outgoing,
-                    &RichText::plain("Отменено."),
-                    SendOptions::default(),
-                )
-                .await;
-            return Ok(());
-        }
+        match prompt.kind {
+            PendingPromptKind::ConfigValue { config_key } => {
+                if msg.text.trim().eq_ignore_ascii_case("cancel")
+                    || msg.text.trim().eq_ignore_ascii_case("/cancel")
+                {
+                    let _ = self
+                        .ui
+                        .answer_smart(
+                            msg.chat_id,
+                            msg.message_id,
+                            msg.is_outgoing,
+                            &RichText::plain("Отменено."),
+                            SendOptions::default(),
+                        )
+                        .await;
+                    return Ok(());
+                }
 
-        match self
-            .config
-            .set_from_text(&prompt.module_id, &prompt.config_key, &msg.text)
-        {
-            Ok(new_val) => {
-                let _ = self
-                    .registry
-                    .notify_config_changed(&prompt.module_id, &prompt.config_key, &new_val)
-                    .await;
-                if let Some((driver, host)) = self.registry.module_handle("core.config") {
-                    let fake_cb = CallbackEvent {
+                match self
+                    .config
+                    .set_from_text(&prompt.module_id, &config_key, &msg.text)
+                {
+                    Ok(new_val) => {
+                        let _ = self
+                            .registry
+                            .notify_config_changed(&prompt.module_id, &config_key, &new_val)
+                            .await;
+                        if let Some((driver, host)) = self.registry.module_handle("core.config") {
+                            let fake_cb = CallbackEvent {
+                                session_id: prompt.ui_session_id.clone(),
+                                callback_id: String::new(),
+                                payload: serde_json::to_string(&BuiltinAction::OpenConfig {
+                                    module_id: Some(prompt.module_id.clone()),
+                                    key: Some(config_key.clone()),
+                                    page: 0,
+                                })?,
+                                user_id: prompt.user_id,
+                                chat_id: Some(msg.chat_id),
+                                message_id: Some(msg.message_id),
+                                is_inline: false,
+                                inline_message_id: None,
+                            };
+                            let _ = driver.on_callback(&host, &fake_cb).await;
+                        }
+                        if let Some(prompt_mid) = prompt.prompt_message_id {
+                            let _ = self
+                                .ui
+                                .delete_messages_best_effort(
+                                    msg.chat_id,
+                                    &[prompt_mid, msg.message_id],
+                                )
+                                .await;
+                        }
+                    }
+                    Err(err) => {
+                        self.send_error_card(
+                            msg,
+                            &format!("Ошибка валидации {config_key}"),
+                            &err.to_string(),
+                        )
+                        .await;
+                    }
+                }
+            }
+            PendingPromptKind::ModuleInput {
+                callback_id,
+                delete_reply,
+            } => {
+                if delete_reply && msg.message_id > 0 {
+                    let _ = self
+                        .ui
+                        .delete_messages_best_effort(msg.chat_id, &[msg.message_id])
+                        .await;
+                }
+                let is_cancel = msg.text.trim().eq_ignore_ascii_case("/cancel");
+                let payload_json = if is_cancel {
+                    serde_json::json!({ "id": format!("{callback_id}:cancel"), "payload": "" })
+                        .to_string()
+                } else {
+                    serde_json::json!({ "id": callback_id, "payload": msg.text }).to_string()
+                };
+                if let Some((driver, host)) = self.registry.module_handle(&prompt.module_id) {
+                    let module_cb = CallbackEvent {
                         session_id: prompt.ui_session_id.clone(),
                         callback_id: String::new(),
-                        payload: serde_json::to_string(&BuiltinAction::OpenConfig {
-                            module_id: Some(prompt.module_id.clone()),
-                            key: Some(prompt.config_key.clone()),
-                            page: 0,
-                        })?,
+                        payload: payload_json,
                         user_id: prompt.user_id,
                         chat_id: Some(msg.chat_id),
                         message_id: Some(msg.message_id),
                         is_inline: false,
                         inline_message_id: None,
                     };
-                    let _ = driver.on_callback(&host, &fake_cb).await;
-                }
-                if let Some(prompt_mid) = prompt.prompt_message_id {
-                    let _ = self
-                        .ui
-                        .delete_messages_best_effort(msg.chat_id, &[prompt_mid, msg.message_id])
+                    if let Err(err) = driver.on_callback(&host, &module_cb).await {
+                        self.send_error_card(
+                            msg,
+                            &format!("{} • input", driver.manifest().name),
+                            &err.to_string(),
+                        )
                         .await;
+                    }
                 }
-            }
-            Err(err) => {
-                self.send_error_card(
-                    msg,
-                    &format!("Ошибка валидации {}", prompt.config_key),
-                    &err.to_string(),
-                )
-                .await;
             }
         }
         Ok(())
