@@ -4,10 +4,10 @@
 
 ## Структура проекта
 
-- [`crates/xiks-types`](crates/xiks-types/src/lib.rs) — общие доменные типы, `RichBuilder` и HTML→UTF-16 компилятор `MessageEntity`, схемы настроек и валидаторов, декларативный UI AST (`FormView`, `PagedListView`, `CardView`, `GalleryView`), темы.
+- [`xiks-types`](https://github.com/xiks-userbot/xiks-types) — отдельный крейт с общими доменными типами, `RichBuilder` и HTML→UTF-16 компилятором `MessageEntity`, схемами настроек и валидаторов, декларативным UI AST (`FormView`, `PagedListView`, `CardView`, `GalleryView`) и темами.
+- [`xiks-sdk`](https://github.com/xiks-userbot/xiks-sdk) — отдельный автономный Rust SDK для написания WASM-плагинов под `wasm32-wasip2`.
 - [`crates/xiks-core`](crates/xiks-core/src/lib.rs) — ядро: SQLite persistence (`Storage`), `ConfigManager`, `SecurityManager` (роли `Owner`/`Sudo`/`Public` + sudoers-правила + capability guard), `UiEngine` (рендер тем, сессии, <=64-байтные callback-токены, fallback без бота), `ModuleRegistry`, `Dispatcher`, `rust_builder` (клонирование через `gix` + сборка модулей через `cargo_metadata` с авто-бутстрапом изолированного Rust-тулчейна).
 - [`crates/xiks-wasm`](crates/xiks-wasm/src/lib.rs) — хост-рантайм WASM Component Model (`wasmtime` + `wasmtime-wasi` + `wit/xiks.wit`) с ограничением памяти и fuel.
-- [`crates/xiks-sdk`](crates/xiks-sdk/src/lib.rs) — автономный Rust SDK для написания WASM-плагинов под `wasm32-wasip2` (готов к публикации отдельно вместе с `xiks-types`).
 - [`crates/xiks-tg`](crates/xiks-tg/src/lib.rs) — двойной Telegram-клиент на `grammers-*` (User MTProto + Companion Inline Bot, кастомные эмодзи и цветные кнопки `KeyboardButtonStyle`).
 - [`crates/xiks-modules`](crates/xiks-modules/src/lib.rs) — встроенные модули (`.help`, `.cfg`, `.theme`, `.prefix`, `.lang`, `.mods`, `.loadmod` с поддержкой файлов/URL/реплаев и Git-исходников, `.repo`, `.pkg` с полями `file`/`src` в `xiks-repo.json`, `.sec`, `.sudo`, `.backup`/`.restore`, `.ping`, `.info`).
 - [`crates/xiks-compat`](crates/xiks-compat/src/lib.rs) — внешний мост совместимости с Python-модулями **Hikka / FTG / GeekTG / Heroku / Dragon / Pyrogram** (`PythonPluginLoader`, `.pycompat`, управляемый `py_venv` с `# requires:` и [`xiks_worker.py`](crates/xiks-compat/python/xiks_worker.py)).

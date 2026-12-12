@@ -13,9 +13,9 @@ xiks-cli            Binary entry point, onboarding wizard, daemon lifecycle, plu
  ├── xiks-wasm      WASM Component Model runtime (wasmtime + wasmtime-wasi + WIT host linker)
  ├── xiks-compat    Compatibility protocol, translators & BridgeDriver for Hikka/FTG/Pyrogram
  ├── xiks-core      Dispatcher, ConfigRegistry, SecurityManager, SQLite store, Theme & UI engine
- └── xiks-types     Shared DTOs, RichText AST, HTML->UTF-16 compiler, Config/Manifest/UI schemas
+ └── xiks-types     External crate (github.com/xiks-userbot/xiks-types): DTOs, RichText AST, UI schemas
 
-xiks-sdk            Ergonomic guest SDK compiled to wasm32-wasip2 (uses xiks-types + wit-bindgen)
+xiks-sdk            External crate (github.com/xiks-userbot/xiks-sdk): guest SDK for wasm32-wasip2
 plugins/*           Standalone WASM plugin components compiled against xiks-sdk
 ```
 

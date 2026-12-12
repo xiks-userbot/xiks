@@ -1,10 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/xiks-types",
     "crates/xiks-core",
     "crates/xiks-wasm",
-    "crates/xiks-sdk",
     "crates/xiks-tg",
     "crates/xiks-modules",
     "crates/xiks-compat",
@@ -20,7 +18,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-xiks-types = { path = "crates/xiks-types" }
+xiks-types = { git = "https://github.com/xiks-userbot/xiks-types" }
 xiks-core = { path = "crates/xiks-core" }
 xiks-wasm = { path = "crates/xiks-wasm" }
 xiks-tg = { path = "crates/xiks-tg" }
@@ -53,4 +51,3 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 wasmtime = { version = "51", features = ["component-model", "async", "cranelift"] }
 wasmtime-wasi = "51"
-wit-bindgen = "0.59"

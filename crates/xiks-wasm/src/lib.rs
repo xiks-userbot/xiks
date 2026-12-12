@@ -771,24 +771,9 @@ mod tests {
         std::fs::create_dir_all(filter_dir.join("src")).unwrap();
         std::fs::create_dir_all(&data_dir).unwrap();
 
-        let workspace_root =
-            std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
-        let sdk_path = workspace_root
-            .join("crates/xiks-sdk")
-            .to_string_lossy()
-            .replace('\\', "/");
-        let sdk_clean = sdk_path.strip_prefix("//?/").unwrap_or(&sdk_path);
-        let types_path = workspace_root
-            .join("crates/xiks-types")
-            .to_string_lossy()
-            .replace('\\', "/");
-        let types_clean = types_path.strip_prefix("//?/").unwrap_or(&types_path);
-
         std::fs::write(
             filter_dir.join("Cargo.toml"),
-            format!(
-                "[package]\nname = \"pipe_filter\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nxiks-sdk = {{ path = \"{sdk_clean}\" }}\nxiks-types = {{ path = \"{types_clean}\" }}\n"
-            ),
+            "[package]\nname = \"pipe_filter\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nxiks-sdk = { git = \"https://github.com/xiks-userbot/xiks-sdk\" }\nxiks-types = { git = \"https://github.com/xiks-userbot/xiks-types\" }\n",
         )
         .unwrap();
         std::fs::write(
