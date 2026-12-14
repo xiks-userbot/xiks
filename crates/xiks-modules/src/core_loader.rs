@@ -1,10 +1,13 @@
+use crate::install_progress::InstallProgressTracker;
 use async_trait::async_trait;
 use xiks_core::module_source::{
     ResolvedCommandSource, derive_python_stem, extract_force_and_args, fetch_http_bytes,
     has_extension, is_wasm_magic, looks_like_python_module, resolve_command_source,
     sanitize_file_name, save_module_bytes, strip_code_fence,
 };
-use xiks_core::rust_builder::{clone_and_build_wasm, looks_like_git_repo_page, looks_like_git_url};
+use xiks_core::rust_builder::{
+    clone_and_build_wasm_with_progress, looks_like_git_repo_page, looks_like_git_url,
+};
 use xiks_core::{CoreError, HostBridge, ModuleDriver, Result};
 use xiks_types::{
     ArgSpec, BuiltinAction, CallbackEvent, Capability, CapabilitySet, CommandInvocation,
@@ -195,6 +198,7 @@ impl CoreLoaderModule {
         file_name: &str,
         bytes: &[u8],
         force: bool,
+        tracker: Option<&InstallProgressTracker>,
     ) -> Result<(ModuleManifest, String)> {
         let plugins_dir = host.core_info().plugins_dir;
         let reg = host.registry()?;
@@ -206,8 +210,14 @@ impl CoreLoaderModule {
         .join(sanitize_file_name(file_name, None, "downloaded_module"));
         let existed_before = predicted.exists();
 
+        if let Some(t) = tracker {
+            t.step(format!("Сохраняю модуль {file_name}…")).await;
+        }
         let saved_path = save_module_bytes(&plugins_dir, file_name, bytes, force)?;
         let saved_str = saved_path.to_string_lossy().to_string();
+        if let Some(t) = tracker {
+            t.step("Загружаю модуль в runtime…").await;
+        }
         match reg
             .load_location_with_options(&saved_str, None, force)
             .await
@@ -222,10 +232,11 @@ impl CoreLoaderModule {
         }
     }
 
-    async fn handle_loadmod(
+    async fn handle_loadmod_with_progress(
         &self,
         host: &HostBridge,
         inv: &CommandInvocation,
+        tracker: &InstallProgressTracker,
     ) -> Result<(ModuleManifest, Option<String>)> {
         let (force, positional) = extract_force_and_args(inv);
         let explicit = positional.first().map(String::as_str);
@@ -244,23 +255,41 @@ impl CoreLoaderModule {
                 if candidate.is_dir() && candidate.join("Cargo.toml").is_file() {
                     let data_dir = host.core_info().data_dir;
                     let data_root = if data_dir.trim().is_empty() {
-                        "data"
+                        "data".to_string()
                     } else {
-                        data_dir.as_str()
+                        data_dir
                     };
-                    let built = clone_and_build_wasm(
-                        std::path::Path::new(data_root),
-                        &path,
-                        None,
-                        None,
-                        None,
-                    )
-                    .await?;
+                    tracker
+                        .step("Подготовка к локальной сборке Rust-модуля…")
+                        .await;
+                    let path_owned = path.clone();
+                    let built = tracker
+                        .track_build(|tx| async move {
+                            clone_and_build_wasm_with_progress(
+                                std::path::Path::new(&data_root),
+                                &path_owned,
+                                None,
+                                None,
+                                None,
+                                tx.as_ref(),
+                            )
+                            .await
+                        })
+                        .await?;
                     let (manifest, saved) = self
-                        .save_and_load_bytes(host, &built.suggested_file_name, &built.bytes, force)
+                        .save_and_load_bytes(
+                            host,
+                            &built.suggested_file_name,
+                            &built.bytes,
+                            force,
+                            Some(tracker),
+                        )
                         .await?;
                     return Ok((manifest, Some(saved)));
                 }
+                tracker
+                    .step(format!("Загружаю локальный модуль {path}…"))
+                    .await;
                 let manifest = reg.load_location_with_options(&path, None, force).await?;
                 Ok((manifest, None))
             }
@@ -268,43 +297,61 @@ impl CoreLoaderModule {
                 if looks_like_git_url(&url) || looks_like_git_repo_page(&url) {
                     let data_dir = host.core_info().data_dir;
                     let data_root = if data_dir.trim().is_empty() {
-                        "data"
+                        "data".to_string()
                     } else {
-                        data_dir.as_str()
+                        data_dir
                     };
-                    let built = clone_and_build_wasm(
-                        std::path::Path::new(data_root),
-                        &url,
-                        None,
-                        None,
-                        None,
-                    )
-                    .await?;
+                    tracker.step("Готовлю Git + Rust WASM сборку…").await;
+                    let url_owned = url.clone();
+                    let built = tracker
+                        .track_build(|tx| async move {
+                            clone_and_build_wasm_with_progress(
+                                std::path::Path::new(&data_root),
+                                &url_owned,
+                                None,
+                                None,
+                                None,
+                                tx.as_ref(),
+                            )
+                            .await
+                        })
+                        .await?;
                     let (manifest, saved) = self
-                        .save_and_load_bytes(host, &built.suggested_file_name, &built.bytes, force)
+                        .save_and_load_bytes(
+                            host,
+                            &built.suggested_file_name,
+                            &built.bytes,
+                            force,
+                            Some(tracker),
+                        )
                         .await?;
                     return Ok((manifest, Some(saved)));
                 }
+                tracker
+                    .step(format!("Скачиваю модуль по HTTP: {url}…"))
+                    .await;
                 let (bytes, suggested) = fetch_http_bytes(host, &url).await?;
                 let file_name =
                     Self::classify_downloaded_filename(suggested.as_deref(), None, &bytes)?;
                 let (manifest, saved) = self
-                    .save_and_load_bytes(host, &file_name, &bytes, force)
+                    .save_and_load_bytes(host, &file_name, &bytes, force, Some(tracker))
                     .await?;
                 Ok((manifest, Some(saved)))
             }
             ResolvedCommandSource::Media(media) => {
+                tracker.step("Обрабатываю файл из вложения…").await;
                 let file_name = Self::classify_downloaded_filename(
                     media.file_name.as_deref(),
                     media.mime_type.as_deref(),
                     &media.bytes,
                 )?;
                 let (manifest, saved) = self
-                    .save_and_load_bytes(host, &file_name, &media.bytes, force)
+                    .save_and_load_bytes(host, &file_name, &media.bytes, force, Some(tracker))
                     .await?;
                 Ok((manifest, Some(saved)))
             }
             ResolvedCommandSource::ReplyText(text) => {
+                tracker.step("Проверяю код модуля из сообщения…").await;
                 let clean = strip_code_fence(&text);
                 if !looks_like_python_module(&clean) {
                     return Err(CoreError::Plugin {
@@ -315,7 +362,7 @@ impl CoreLoaderModule {
                 }
                 let file_name = format!("{}.py", derive_python_stem(&clean, "reply_mod"));
                 let (manifest, saved) = self
-                    .save_and_load_bytes(host, &file_name, clean.as_bytes(), force)
+                    .save_and_load_bytes(host, &file_name, clean.as_bytes(), force, Some(tracker))
                     .await?;
                 Ok((manifest, Some(saved)))
             }
@@ -338,20 +385,54 @@ impl ModuleDriver for CoreLoaderModule {
                 host.emit_view(inv, view).await?;
             }
             "loadmod" | "dlmod" => {
-                let (manifest, saved_path) = self.handle_loadmod(host, inv).await?;
-                let mut builder = RichBuilder::new();
-                builder
-                    .text("✅ Модуль загружен: ")
-                    .bold(&manifest.name)
-                    .text(" (")
-                    .code(&manifest.id)
-                    .text(")");
-                if let Some(saved) = saved_path {
-                    builder.newline().text("📁 Файл: ").code(&saved);
+                let subtitle = inv.args.iter().find(|a| !a.starts_with('-')).cloned();
+                let tracker = InstallProgressTracker::start_chat(
+                    host,
+                    inv,
+                    "Установка модуля",
+                    subtitle,
+                    "Определяю источник модуля…",
+                )
+                .await?;
+                match self.handle_loadmod_with_progress(host, inv, &tracker).await {
+                    Ok((manifest, saved_path)) => {
+                        if inv.piped {
+                            let mut builder = RichBuilder::new();
+                            builder
+                                .text("✅ Модуль загружен: ")
+                                .bold(&manifest.name)
+                                .text(" (")
+                                .code(&manifest.id)
+                                .text(")");
+                            if let Some(saved) = saved_path {
+                                builder.newline().text("📁 Файл: ").code(&saved);
+                            }
+                            let rich = builder.build();
+                            host.telegram_answer(&inv.message, &rich, Default::default())
+                                .await?;
+                        } else {
+                            let mut details =
+                                vec![("🆔 Модуль".to_string(), manifest.id.clone(), true)];
+                            if let Some(saved) = saved_path {
+                                details.push(("📁 Файл".to_string(), saved, true));
+                            }
+                            tracker
+                                .finish_success(
+                                    format!("Модуль загружен: {}", manifest.name),
+                                    details,
+                                )
+                                .await?;
+                        }
+                    }
+                    Err(err) => {
+                        if inv.piped {
+                            return Err(err);
+                        }
+                        if tracker.finish_error(&err).await.is_err() {
+                            return Err(err);
+                        }
+                    }
                 }
-                let rich = builder.build();
-                host.telegram_answer(&inv.message, &rich, Default::default())
-                    .await?;
             }
             "reloadmod" => {
                 let id = inv.args.first().ok_or_else(|| CoreError::Plugin {

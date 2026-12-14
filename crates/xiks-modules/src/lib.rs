@@ -5,6 +5,7 @@ pub mod core_loader;
 pub mod core_pkg;
 pub mod core_security;
 pub mod core_sys;
+pub mod install_progress;
 
 pub use core_backup::CoreBackupModule;
 pub use core_config::CoreConfigModule;
@@ -2225,16 +2226,36 @@ mod tests {
             .unwrap();
         assert!(core.registry.module_handle("wasm.mini_dual").is_some());
 
-        // Reinstalling with `--src` invokes Cargo + cargo_metadata and replaces `.wasm` from source!
+        // Reinstalling with `--src` invokes Cargo + cargo_metadata and logs live stages before completing!
+        let mark_src = tg.calls.lock().unwrap().len();
         core.dispatcher
             .dispatch_message(run_owner(3, ".pkg install -f --src dualmod"))
             .await
             .unwrap();
+        let src_edits: Vec<String> = tg.calls.lock().unwrap()[mark_src..]
+            .iter()
+            .filter_map(|c| match c {
+                RecordedTelegramCall::Edit { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            src_edits.len() >= 4,
+            "expected live progress edits, got: {src_edits:?}"
+        );
+        assert!(src_edits.iter().any(|t| t.contains("Cargo.toml")));
+        assert!(src_edits.iter().any(|t| t.contains("Загружаю модуль")));
+        assert!(
+            src_edits
+                .last()
+                .is_some_and(|t| t.contains("Пакет установлен"))
+        );
         let rebuilt_bytes = std::fs::read(plugins_dir.join("mini_dual.wasm")).unwrap();
         assert_ne!(rebuilt_bytes, prebuilt);
         assert!(xiks_core::module_source::is_wasm_magic(&rebuilt_bytes));
 
-        // `.loadmod <local_cargo_dir>` builds and loads directly too!
+        // `.loadmod <local_cargo_dir>` builds and loads directly too, logging live steps!
+        let mark_load = tg.calls.lock().unwrap().len();
         core.dispatcher
             .dispatch_message(run_owner(
                 4,
@@ -2242,6 +2263,23 @@ mod tests {
             ))
             .await
             .unwrap();
+        let load_edits: Vec<String> = tg.calls.lock().unwrap()[mark_load..]
+            .iter()
+            .filter_map(|c| match c {
+                RecordedTelegramCall::Edit { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            load_edits.len() >= 4,
+            "expected loadmod progress edits, got: {load_edits:?}"
+        );
+        assert!(load_edits.iter().any(|t| t.contains("Cargo.toml")));
+        assert!(
+            load_edits
+                .last()
+                .is_some_and(|t| t.contains("Модуль загружен"))
+        );
         assert!(core.registry.module_handle("wasm.mini_dual_mod").is_some());
 
         let _ = std::fs::remove_dir_all(&base);
@@ -2882,6 +2920,263 @@ mod tests {
         assert!(core_b.registry.module_handle("wasm.beta").is_none());
         assert!(plugins_b.join("alpha.wasm").is_file());
         assert!(toml_b.is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn live_install_progress_streams_for_git_loadmod_and_inline_pkg_src() {
+        let has_git = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_git {
+            eprintln!("skipping git progress test: git CLI not found to seed fixture repo");
+            return;
+        }
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("xiks_live_git_prog_{uniq}"));
+        let git_origin = base.join("origin");
+        let repo_dir = base.join("pkg_repo");
+        let plugins_dir = base.join("plugins");
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(git_origin.join("src")).unwrap();
+        std::fs::create_dir_all(git_origin.join("plugins/sub/src")).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        std::fs::write(
+            git_origin.join("Cargo.toml"),
+            "[package]\nname = \"git_live_mod\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            git_origin.join("src/lib.rs"),
+            "#[unsafe(no_mangle)]\npub extern \"C\" fn ping_live() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            git_origin.join("plugins/sub/Cargo.toml"),
+            "[package]\nname = \"pkg_sub_mod\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            git_origin.join("plugins/sub/src/lib.rs"),
+            "#[unsafe(no_mangle)]\npub extern \"C\" fn ping_sub() -> i32 { 2 }\n",
+        )
+        .unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&git_origin)
+                .args(args)
+                .output()
+                .expect("git init");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Tester"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "initial"]);
+
+        let canon = std::fs::canonicalize(&git_origin).unwrap_or(git_origin.clone());
+        let slash = canon.to_string_lossy().replace('\\', "/");
+        let clean = slash.strip_prefix("//?/").unwrap_or(&slash);
+        let git_url = if clean.starts_with('/') {
+            format!("file://{clean}")
+        } else {
+            format!("file:///{clean}")
+        };
+
+        std::fs::write(
+            repo_dir.join("xiks-repo.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "name": "srcgit",
+                "packages": [{
+                    "id": "gitlive",
+                    "name": "Git Live Mod",
+                    "version": "0.1.0",
+                    "src": git_url,
+                    "rev": "main",
+                    "subdir": "plugins/sub"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let storage = Storage::open_in_memory().unwrap();
+        let tg = Arc::new(MemoryTelegramGateway::new(true));
+        let core = XiksCore::boot(
+            storage,
+            CoreInfo {
+                owner_id: 1,
+                inline_bot_username: Some("xiks_bot".into()),
+                plugins_dir: plugins_dir.to_string_lossy().to_string(),
+                data_dir: data_dir.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            tg.clone(),
+        )
+        .unwrap();
+        core.registry.register_loader(Arc::new(MockDynamicLoader));
+        register_builtin_modules(&core.registry).await.unwrap();
+
+        let msg = |id: i32, text: &str| IncomingMessage {
+            chat_id: 9,
+            chat_kind: ChatKind::Private,
+            chat_title: None,
+            message_id: id,
+            sender_id: Some(1),
+            sender_name: None,
+            sender_username: None,
+            is_outgoing: true,
+            text: text.into(),
+            reply_to_msg_id: None,
+            timestamp: id as i64,
+        };
+
+        // 1. `.loadmod <file:///...>` logs Git clone -> Cargo build -> save -> load live!
+        let mark_git = tg.calls.lock().unwrap().len();
+        core.dispatcher
+            .dispatch_message(msg(1, &format!(".loadmod {git_url}")))
+            .await
+            .unwrap();
+        let git_edits: Vec<String> = tg.calls.lock().unwrap()[mark_git..]
+            .iter()
+            .filter_map(|c| match c {
+                RecordedTelegramCall::Edit { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            git_edits
+                .iter()
+                .any(|t| t.contains("Клонирую Git-репозиторий"))
+        );
+        assert!(git_edits.iter().any(|t| t.contains("Cargo.toml")));
+        assert!(
+            git_edits
+                .iter()
+                .any(|t| t.contains("Загружаю модуль в runtime"))
+        );
+        assert!(
+            git_edits
+                .last()
+                .is_some_and(|t| t.contains("Модуль загружен"))
+        );
+        assert!(core.registry.module_handle("wasm.git_live_mod").is_some());
+
+        // 2. Inline UI callback installation updates the inline card live through build stages!
+        core.dispatcher
+            .dispatch_message(msg(2, &format!(".repo add \"{}\"", repo_dir.display())))
+            .await
+            .unwrap();
+        core.dispatcher
+            .dispatch_message(msg(3, ".pkg info gitlive"))
+            .await
+            .unwrap();
+        let pkg_token = tg
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                RecordedTelegramCall::SendInline { token, .. } => Some(token.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let pkg_card = core.ui.prepare_inline_session_result(&pkg_token).unwrap();
+        let build_btn = pkg_card
+            .rows
+            .iter()
+            .flatten()
+            .find(|b| b.text.contains("Собрать"))
+            .and_then(|b| match &b.action {
+                CompiledButtonAction::CallbackData(d) => Some(d.clone()),
+                _ => None,
+            })
+            .expect("expected 'Собрать' button");
+
+        let mark_cb = tg.calls.lock().unwrap().len();
+        core.dispatcher
+            .dispatch_callback(CallbackEvent {
+                session_id: String::new(),
+                callback_id: "cb_git_src".into(),
+                chat_id: Some(9),
+                message_id: None,
+                is_inline: true,
+                inline_message_id: Some("im_git_src".into()),
+                user_id: 1,
+                payload: build_btn,
+            })
+            .await
+            .unwrap();
+        let inline_edits: Vec<String> = tg.calls.lock().unwrap()[mark_cb..]
+            .iter()
+            .filter_map(|c| match c {
+                RecordedTelegramCall::EditInline { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            inline_edits.len() >= 4,
+            "expected inline progress edits, got: {inline_edits:?}"
+        );
+        assert!(
+            inline_edits
+                .iter()
+                .any(|t| t.contains("Клонирую Git-репозиторий"))
+        );
+        assert!(inline_edits.iter().any(|t| t.contains("Cargo.toml")));
+        assert!(
+            inline_edits
+                .iter()
+                .any(|t| t.contains("Загружаю модуль в runtime"))
+        );
+        assert!(
+            inline_edits
+                .last()
+                .is_some_and(|t| t.contains("Установлен") && t.contains("wasm.pkg_sub_mod"))
+        );
+        assert!(core.registry.module_handle("wasm.pkg_sub_mod").is_some());
+
+        // 3. Failed `.loadmod` reports completed steps before the failing ❌ step + Причина!
+        let mark_err = tg.calls.lock().unwrap().len();
+        core.dispatcher
+            .dispatch_message(msg(4, ".loadmod file:///nonexistent_xiks_git_repo"))
+            .await
+            .unwrap();
+        let err_edits: Vec<String> = tg.calls.lock().unwrap()[mark_err..]
+            .iter()
+            .filter_map(|c| match c {
+                RecordedTelegramCall::Edit { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            err_edits
+                .iter()
+                .any(|t| t.contains("Клонирую Git-репозиторий"))
+        );
+        assert!(
+            err_edits
+                .last()
+                .is_some_and(|t| t.contains("❌") && t.contains("Причина:"))
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

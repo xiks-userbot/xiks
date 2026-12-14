@@ -1,3 +1,4 @@
+use crate::install_progress::InstallProgressTracker;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -6,7 +7,9 @@ use xiks_core::module_source::{
     extract_flag_and_args, extract_force_and_args, fetch_http_bytes, file_name_from_url,
     has_extension, is_wasm_magic, looks_like_http_url, sanitize_file_name, save_module_bytes,
 };
-use xiks_core::rust_builder::{clone_and_build_wasm, looks_like_git_repo_page, looks_like_git_url};
+use xiks_core::rust_builder::{
+    clone_and_build_wasm_with_progress, looks_like_git_repo_page, looks_like_git_url,
+};
 use xiks_core::{CoreError, HostBridge, HttpRequest, ModuleDriver, Result};
 use xiks_types::{
     ArgSpec, BuiltinAction, ButtonStyle, CallbackEvent, Capability, CapabilitySet, CardField,
@@ -119,9 +122,13 @@ pub struct InstalledPkg {
     pub install_mode: Option<InstallMode>,
 }
 
-enum InstallOutcome {
+enum InstallPlan {
     NeedsChoice(UiView),
-    Installed(InstalledPkg, ModuleManifest),
+    Ready {
+        repo_name: String,
+        pkg: PackageEntry,
+        mode: InstallMode,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -488,51 +495,139 @@ impl CorePkgModule {
                     message: "укажите пакет для установки: pkg install [-f] [--src|--bin] <pkg_id>"
                         .into(),
                 })?;
-                match self.prepare_or_install(host, target, force, mode).await? {
-                    InstallOutcome::NeedsChoice(choice_view) => {
+                match self.resolve_install_plan(host, target, force, mode)? {
+                    InstallPlan::NeedsChoice(choice_view) => {
                         host.emit_view(inv, choice_view).await?;
                     }
-                    InstallOutcome::Installed(record, manifest) => {
-                        let mode_label = match record.install_mode {
-                            Some(InstallMode::Source) => "собрано из src",
-                            _ => "скачано",
-                        };
-                        let rich = RichBuilder::new()
-                            .text("✅ Пакет установлен (")
-                            .text(mode_label)
-                            .text("): ")
-                            .bold(&manifest.name)
-                            .text(" (")
-                            .code(&record.pkg_id)
-                            .text(")")
-                            .newline()
-                            .text("📦 Модуль: ")
-                            .code(&record.module_id)
-                            .text(" • Файл: ")
-                            .code(&record.file_path)
-                            .build();
-                        host.telegram_answer(&inv.message, &rich, Default::default())
-                            .await?;
+                    InstallPlan::Ready {
+                        repo_name,
+                        pkg,
+                        mode: resolved_mode,
+                    } => {
+                        let tracker = InstallProgressTracker::start_chat(
+                            host,
+                            inv,
+                            format!("Установка {}", pkg.id),
+                            Some(format!("{repo_name}/{}", pkg.id)),
+                            "Подготовка к установке…",
+                        )
+                        .await?;
+                        match self
+                            .execute_install_plan(
+                                host,
+                                repo_name,
+                                pkg,
+                                force,
+                                resolved_mode,
+                                Some(&tracker),
+                            )
+                            .await
+                        {
+                            Ok((record, manifest)) => {
+                                let mode_label = match record.install_mode {
+                                    Some(InstallMode::Source) => "собрано из src",
+                                    _ => "скачано",
+                                };
+                                if inv.piped {
+                                    let rich = RichBuilder::new()
+                                        .text("✅ Пакет установлен (")
+                                        .text(mode_label)
+                                        .text("): ")
+                                        .bold(&manifest.name)
+                                        .text(" (")
+                                        .code(&record.pkg_id)
+                                        .text(")")
+                                        .newline()
+                                        .text("📦 Модуль: ")
+                                        .code(&record.module_id)
+                                        .text(" • Файл: ")
+                                        .code(&record.file_path)
+                                        .build();
+                                    host.telegram_answer(&inv.message, &rich, Default::default())
+                                        .await?;
+                                } else {
+                                    tracker
+                                        .finish_success(
+                                            format!(
+                                                "Пакет установлен ({mode_label}): {}",
+                                                manifest.name
+                                            ),
+                                            vec![
+                                                ("🆔 Пакет".into(), record.pkg_id, true),
+                                                ("📦 Модуль".into(), record.module_id, true),
+                                                ("📁 Файл".into(), record.file_path, true),
+                                            ],
+                                        )
+                                        .await?;
+                                }
+                            }
+                            Err(err) => {
+                                if inv.piped {
+                                    return Err(err);
+                                }
+                                if tracker.finish_error(&err).await.is_err() {
+                                    return Err(err);
+                                }
+                            }
+                        }
                     }
                 }
             }
             Some("update" | "upgrade") => {
                 let target = positional.get(1).map(String::as_str);
-                let updated = self.update_packages(host, target, force, mode).await?;
-                let rich = if updated.is_empty() {
-                    RichBuilder::new()
-                        .text("✨ Все установленные пакеты уже актуальны.")
-                        .build()
-                } else {
-                    RichBuilder::new()
-                        .text("🔄 Обновлено пакетов (")
-                        .bold(&updated.len().to_string())
-                        .text("): ")
-                        .code(&updated.join(", "))
-                        .build()
-                };
-                host.telegram_answer(&inv.message, &rich, Default::default())
-                    .await?;
+                let tracker = InstallProgressTracker::start_chat(
+                    host,
+                    inv,
+                    "Обновление пакетов",
+                    target.map(str::to_string),
+                    "Обновляю индексы репозиториев…",
+                )
+                .await?;
+                match self
+                    .update_packages(host, target, force, mode, Some(&tracker))
+                    .await
+                {
+                    Ok(updated) => {
+                        if inv.piped {
+                            let rich = if updated.is_empty() {
+                                RichBuilder::new()
+                                    .text("✨ Все установленные пакеты уже актуальны.")
+                                    .build()
+                            } else {
+                                RichBuilder::new()
+                                    .text("🔄 Обновлено пакетов (")
+                                    .bold(&updated.len().to_string())
+                                    .text("): ")
+                                    .code(&updated.join(", "))
+                                    .build()
+                            };
+                            host.telegram_answer(&inv.message, &rich, Default::default())
+                                .await?;
+                        } else if updated.is_empty() {
+                            tracker
+                                .finish_success(
+                                    "Все установленные пакеты уже актуальны.",
+                                    Vec::new(),
+                                )
+                                .await?;
+                        } else {
+                            tracker
+                                .finish_success(
+                                    format!("Обновлено пакетов: {}", updated.len()),
+                                    vec![("📦 Пакеты".into(), updated.join(", "), true)],
+                                )
+                                .await?;
+                        }
+                    }
+                    Err(err) => {
+                        if inv.piped {
+                            return Err(err);
+                        }
+                        if tracker.finish_error(&err).await.is_err() {
+                            return Err(err);
+                        }
+                    }
+                }
             }
             Some("remove" | "rm" | "uninstall" | "del") => {
                 let target = positional.get(1).ok_or_else(|| CoreError::Plugin {
@@ -567,13 +662,13 @@ impl CorePkgModule {
         Ok(())
     }
 
-    async fn prepare_or_install(
+    fn resolve_install_plan(
         &self,
         host: &HostBridge,
         query: &str,
         force: bool,
         requested_mode: Option<InstallMode>,
-    ) -> Result<InstallOutcome> {
+    ) -> Result<InstallPlan> {
         let repos = Self::load_repos(host)?;
         let (repo, pkg) = find_package(&repos, query)?;
         let repo_name = repo.name.clone();
@@ -606,9 +701,9 @@ impl CorePkgModule {
             }
             None => {
                 if pkg.has_both_sources() {
-                    return Ok(InstallOutcome::NeedsChoice(
-                        Self::build_install_choice_card(repo, &pkg, force),
-                    ));
+                    return Ok(InstallPlan::NeedsChoice(Self::build_install_choice_card(
+                        repo, &pkg, force,
+                    )));
                 }
                 if pkg.file_location().is_some() {
                     InstallMode::Prebuilt
@@ -626,12 +721,34 @@ impl CorePkgModule {
             }
         };
 
+        Ok(InstallPlan::Ready {
+            repo_name,
+            pkg,
+            mode: effective_mode,
+        })
+    }
+
+    async fn execute_install_plan(
+        &self,
+        host: &HostBridge,
+        repo_name: String,
+        pkg: PackageEntry,
+        force: bool,
+        effective_mode: InstallMode,
+        tracker: Option<&InstallProgressTracker>,
+    ) -> Result<(InstalledPkg, ModuleManifest)> {
         let (bytes, ext, raw_file_name, source_sha) = match effective_mode {
             InstallMode::Prebuilt => {
                 let loc = pkg.file_location().expect("checked file location");
                 let (bytes, suggested_name) = if looks_like_http_url(loc) {
+                    if let Some(t) = tracker {
+                        t.step(format!("Скачиваю файл: {loc}…")).await;
+                    }
                     fetch_http_bytes(host, loc).await?
                 } else {
+                    if let Some(t) = tracker {
+                        t.step(format!("Читаю файл: {loc}…")).await;
+                    }
                     let data = std::fs::read(loc).map_err(|e| CoreError::Plugin {
                         module_id: pkg.id.clone(),
                         message: format!("не удалось прочитать пакет '{loc}': {e}"),
@@ -643,6 +760,9 @@ impl CorePkgModule {
                     (data, fname)
                 };
 
+                if let Some(t) = tracker {
+                    t.step("Проверяю SHA-256 пакета…").await;
+                }
                 let digest_hex = sha256_hex(&bytes);
                 if let Some(expected) = pkg
                     .sha256
@@ -670,21 +790,44 @@ impl CorePkgModule {
                 (bytes, ext, raw_name, Some(digest_hex))
             }
             InstallMode::Source => {
-                let src_loc = pkg.src_location().expect("checked src location");
+                let src_loc = pkg
+                    .src_location()
+                    .expect("checked src location")
+                    .to_string();
                 let info = host.core_info();
                 let data_root = if info.data_dir.trim().is_empty() {
-                    "data"
+                    "data".to_string()
                 } else {
-                    info.data_dir.as_str()
+                    info.data_dir
                 };
-                let built = clone_and_build_wasm(
-                    Path::new(data_root),
-                    src_loc,
-                    pkg.rev.as_deref(),
-                    pkg.subdir.as_deref(),
-                    pkg.package.as_deref(),
-                )
-                .await?;
+                let rev = pkg.rev.clone();
+                let subdir = pkg.subdir.clone();
+                let package = pkg.package.clone();
+                let built = if let Some(t) = tracker {
+                    t.step("Готовлю сборку из исходников…").await;
+                    t.track_build(|tx| async move {
+                        clone_and_build_wasm_with_progress(
+                            Path::new(&data_root),
+                            &src_loc,
+                            rev.as_deref(),
+                            subdir.as_deref(),
+                            package.as_deref(),
+                            tx.as_ref(),
+                        )
+                        .await
+                    })
+                    .await?
+                } else {
+                    clone_and_build_wasm_with_progress(
+                        Path::new(&data_root),
+                        &src_loc,
+                        rev.as_deref(),
+                        subdir.as_deref(),
+                        package.as_deref(),
+                        None,
+                    )
+                    .await?
+                };
                 let raw_name = pkg.file_name.clone().unwrap_or(built.suggested_file_name);
                 let digest_hex = sha256_hex(&built.bytes);
                 (built.bytes, ".wasm", raw_name, Some(digest_hex))
@@ -707,9 +850,15 @@ impl CorePkgModule {
                 .iter()
                 .any(|i| i.pkg_id.eq_ignore_ascii_case(&pkg.id));
 
+        if let Some(t) = tracker {
+            t.step(format!("Сохраняю модуль {file_name}…")).await;
+        }
         let saved_path = save_module_bytes(&plugins_dir, &file_name, &bytes, replacing_existing)?;
         let saved_str = saved_path.to_string_lossy().to_string();
 
+        if let Some(t) = tracker {
+            t.step("Загружаю модуль в runtime…").await;
+        }
         let reg = host.registry()?;
         let manifest = match reg
             .load_location_with_options(&saved_str, None, replacing_existing)
@@ -752,7 +901,7 @@ impl CorePkgModule {
             installed.push(record.clone());
         }
         Self::save_installed(host, &installed)?;
-        Ok(InstallOutcome::Installed(record, manifest))
+        Ok((record, manifest))
     }
 
     async fn update_packages(
@@ -761,11 +910,16 @@ impl CorePkgModule {
         only_pkg: Option<&str>,
         force: bool,
         explicit_mode: Option<InstallMode>,
+        tracker: Option<&InstallProgressTracker>,
     ) -> Result<Vec<String>> {
         let repos = self.refresh_repositories(host, None).await?;
         let installed = Self::load_installed(host)?;
         if installed.is_empty() {
             return Ok(Vec::new());
+        }
+
+        if let Some(t) = tracker {
+            t.step("Проверяю версии установленных пакетов…").await;
         }
 
         let mut updated = Vec::new();
@@ -776,8 +930,9 @@ impl CorePkgModule {
             {
                 continue;
             }
-            let Ok((_, pkg)) = find_package(&repos, &format!("{}/{}", inst.repo_name, inst.pkg_id))
-                .or_else(|_| find_package(&repos, &inst.pkg_id))
+            let Ok((repo_ref, pkg)) =
+                find_package(&repos, &format!("{}/{}", inst.repo_name, inst.pkg_id))
+                    .or_else(|_| find_package(&repos, &inst.pkg_id))
             else {
                 continue;
             };
@@ -797,11 +952,28 @@ impl CorePkgModule {
                     }
                 });
                 let target_ref = format!("{}/{}", inst.repo_name, pkg.id);
-                if matches!(
-                    self.prepare_or_install(host, &target_ref, true, mode)
-                        .await?,
-                    InstallOutcome::Installed(_, _)
-                ) {
+                if let InstallPlan::Ready {
+                    repo_name,
+                    pkg: resolved_pkg,
+                    mode: resolved_mode,
+                } = self.resolve_install_plan(host, &target_ref, true, mode)?
+                {
+                    if let Some(t) = tracker {
+                        t.step(format!(
+                            "Обновляю {} (из {})…",
+                            resolved_pkg.id, repo_ref.name
+                        ))
+                        .await;
+                    }
+                    self.execute_install_plan(
+                        host,
+                        repo_name,
+                        resolved_pkg,
+                        true,
+                        resolved_mode,
+                        tracker,
+                    )
+                    .await?;
                     updated.push(pkg.id.clone());
                 }
             }
@@ -1330,8 +1502,8 @@ impl ModuleDriver for CorePkgModule {
                 mode,
             } => {
                 let target = format!("{repo}/{pkg_id}");
-                match self.prepare_or_install(host, &target, force, mode).await? {
-                    InstallOutcome::NeedsChoice(choice_view) => {
+                match self.resolve_install_plan(host, &target, force, mode)? {
+                    InstallPlan::NeedsChoice(choice_view) => {
                         host.ui_edit_view(&cb.session_id, choice_view).await?;
                         host.ui_answer_callback(
                             &cb.callback_id,
@@ -1340,14 +1512,64 @@ impl ModuleDriver for CorePkgModule {
                         )
                         .await?;
                     }
-                    InstallOutcome::Installed(record, _) => {
-                        let repos = Self::load_repos(host)?;
-                        let (repo_ref, pkg) = find_package(&repos, &target)
-                            .or_else(|_| find_package(&repos, &pkg_id))?;
-                        let card = Self::build_package_card(repo_ref, pkg, Some(&record));
-                        host.ui_edit_view(&cb.session_id, card).await?;
-                        host.ui_answer_callback(&cb.callback_id, Some("Пакет установлен"), false)
-                            .await?;
+                    InstallPlan::Ready {
+                        repo_name,
+                        pkg,
+                        mode: resolved_mode,
+                    } => {
+                        let back_buttons = vec![Self::cb_btn(
+                            "⬅️ К пакету",
+                            "back_info",
+                            PkgCallbackAction::Info {
+                                repo: repo_name.clone(),
+                                pkg_id: pkg.id.clone(),
+                            },
+                        )];
+                        let tracker = InstallProgressTracker::start_inline_card(
+                            host,
+                            &cb.session_id,
+                            format!("Установка {}", pkg.id),
+                            Some(format!("{repo_name}/{}", pkg.id)),
+                            "Подготовка к установке…",
+                            back_buttons,
+                        )
+                        .await?;
+                        match self
+                            .execute_install_plan(
+                                host,
+                                repo_name,
+                                pkg,
+                                force,
+                                resolved_mode,
+                                Some(&tracker),
+                            )
+                            .await
+                        {
+                            Ok((record, _)) => {
+                                let repos = Self::load_repos(host)?;
+                                let (repo_ref, pkg_ref) = find_package(&repos, &target)
+                                    .or_else(|_| find_package(&repos, &pkg_id))?;
+                                let card =
+                                    Self::build_package_card(repo_ref, pkg_ref, Some(&record));
+                                host.ui_edit_view(&cb.session_id, card).await?;
+                                host.ui_answer_callback(
+                                    &cb.callback_id,
+                                    Some("Пакет установлен"),
+                                    false,
+                                )
+                                .await?;
+                            }
+                            Err(err) => {
+                                let _ = tracker.finish_error(&err).await;
+                                let _ = host
+                                    .ui_answer_callback(
+                                        &cb.callback_id,
+                                        Some(&err.to_string()),
+                                        true,
+                                    )
+                                    .await;
+                            }
+                        }
                     }
                 }
             }

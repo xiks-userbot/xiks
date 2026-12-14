@@ -2,13 +2,14 @@ use crate::error::{CoreError, Result};
 use crate::module_source::{is_wasm_magic, sanitize_file_name};
 use cargo_metadata::{CrateType, Message, MetadataCommand, diagnostic::DiagnosticLevel};
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
-use tokio::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tokio::sync::{Mutex, mpsc};
 
 const WASM_TARGET_TRIPLE: &str = "wasm32-wasip2";
 
@@ -18,6 +19,63 @@ fn build_mutex() -> &'static Mutex<()> {
     BUILD_LOCK.get_or_init(|| Mutex::new(()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildStage {
+    Cloning {
+        url: String,
+    },
+    CheckingToolchain,
+    DownloadingToolchain,
+    InspectingManifest,
+    Building {
+        crate_name: Option<String>,
+        compiled: usize,
+    },
+    Finalizing,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildProgress {
+    pub stage: BuildStage,
+    pub message: String,
+}
+
+pub type ProgressSender = mpsc::UnboundedSender<BuildProgress>;
+
+fn emit_progress(tx: Option<&ProgressSender>, stage: BuildStage, message: impl Into<String>) {
+    if let Some(tx) = tx {
+        let _ = tx.send(BuildProgress {
+            stage,
+            message: message.into(),
+        });
+    }
+}
+
+fn has_git_cli() -> bool {
+    static HAS_GIT: OnceLock<bool> = OnceLock::new();
+    *HAS_GIT.get_or_init(|| {
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+fn ensure_isolated_gitconfig(rust_root: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(rust_root)?;
+    let path = rust_root.join("gitconfig");
+    let content = "[credential]\n\thelper =\n[core]\n\taskPass =\n";
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
+        std::fs::write(&path, content)?;
+    }
+    Ok(path)
+}
+
+fn is_ssh_git_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("ssh://") || lower.starts_with("git+ssh://") || lower.starts_with("git@")
+}
+
 #[derive(Debug, Clone)]
 pub struct CargoToolchain {
     pub cargo_exe: PathBuf,
@@ -25,9 +83,32 @@ pub struct CargoToolchain {
     pub rustup_home: Option<PathBuf>,
     pub cargo_home: Option<PathBuf>,
     pub target_dir: PathBuf,
+    pub gitconfig_path: PathBuf,
 }
 
 impl CargoToolchain {
+    fn git_env_pairs(&self) -> Vec<(&'static str, std::ffi::OsString)> {
+        let mut pairs: Vec<(&'static str, std::ffi::OsString)> = vec![
+            ("GIT_TERMINAL_PROMPT", "0".into()),
+            ("GCM_INTERACTIVE", "never".into()),
+            ("GCM_GUI_PROMPT", "false".into()),
+            ("GIT_ASKPASS", "".into()),
+            ("SSH_ASKPASS", "".into()),
+            ("SSH_ASKPASS_REQUIRE", "never".into()),
+            (
+                "GIT_CONFIG_GLOBAL",
+                self.gitconfig_path.as_os_str().to_os_string(),
+            ),
+            ("GIT_CONFIG_COUNT", "1".into()),
+            ("GIT_CONFIG_KEY_0", "credential.helper".into()),
+            ("GIT_CONFIG_VALUE_0", "".into()),
+        ];
+        if has_git_cli() {
+            pairs.push(("CARGO_NET_GIT_FETCH_WITH_CLI", "true".into()));
+        }
+        pairs
+    }
+
     fn apply_env(&self, cmd: &mut Command, include_target_dir: bool) {
         if include_target_dir {
             cmd.env("CARGO_TARGET_DIR", &self.target_dir);
@@ -38,6 +119,9 @@ impl CargoToolchain {
         if let Some(ch) = &self.cargo_home {
             cmd.env("CARGO_HOME", ch);
         }
+        for (k, v) in self.git_env_pairs() {
+            cmd.env(k, v);
+        }
         if let Some(bin_dir) = self.cargo_exe.parent()
             && !bin_dir.as_os_str().is_empty()
         {
@@ -47,6 +131,18 @@ impl CargoToolchain {
             if let Ok(joined) = std::env::join_paths(paths) {
                 cmd.env("PATH", joined);
             }
+        }
+    }
+
+    fn apply_metadata_env(&self, meta: &mut MetadataCommand) {
+        if let Some(rh) = &self.rustup_home {
+            meta.env("RUSTUP_HOME", rh);
+        }
+        if let Some(ch) = &self.cargo_home {
+            meta.env("CARGO_HOME", ch);
+        }
+        for (k, v) in self.git_env_pairs() {
+            meta.env(k, v);
         }
     }
 }
@@ -216,11 +312,25 @@ fn rustup_init_spec() -> Result<(&'static str, Option<&'static str>)> {
 /// Ensure Cargo + `wasm32-wasip2` target exist, preferring already-installed toolchains
 /// and automatically bootstrapping an isolated toolchain under `<data_dir>/rust/` otherwise.
 pub async fn ensure_cargo_toolchain(data_dir: &Path) -> Result<CargoToolchain> {
+    ensure_cargo_toolchain_with_progress(data_dir, None).await
+}
+
+async fn ensure_cargo_toolchain_with_progress(
+    data_dir: &Path,
+    progress: Option<&ProgressSender>,
+) -> Result<CargoToolchain> {
+    emit_progress(
+        progress,
+        BuildStage::CheckingToolchain,
+        format!("Проверяю Rust-тулчейн ({WASM_TARGET_TRIPLE})…"),
+    );
+
     let rust_root = data_dir.join("rust");
     let rustup_home = rust_root.join("rustup");
     let cargo_home = rust_root.join("cargo");
     let target_dir = rust_root.join("target");
     std::fs::create_dir_all(&target_dir)?;
+    let gitconfig_path = ensure_isolated_gitconfig(&rust_root)?;
 
     let suffix = exe_suffix();
     let isolated_cargo = cargo_home.join("bin").join(format!("cargo{suffix}"));
@@ -236,6 +346,7 @@ pub async fn ensure_cargo_toolchain(data_dir: &Path) -> Result<CargoToolchain> {
             rustup_home: Some(rustup_home),
             cargo_home: Some(cargo_home),
             target_dir,
+            gitconfig_path,
         });
     }
 
@@ -254,9 +365,16 @@ pub async fn ensure_cargo_toolchain(data_dir: &Path) -> Result<CargoToolchain> {
                 rustup_home: None,
                 cargo_home: None,
                 target_dir,
+                gitconfig_path,
             });
         }
     }
+
+    emit_progress(
+        progress,
+        BuildStage::DownloadingToolchain,
+        format!("Устанавливаю изолированный Rust-тулчейн ({WASM_TARGET_TRIPLE})…"),
+    );
 
     // Bootstrap isolated rustup + stable + wasm32-wasip2 inside `data/rust/`.
     bootstrap_isolated_toolchain(
@@ -267,10 +385,12 @@ pub async fn ensure_cargo_toolchain(data_dir: &Path) -> Result<CargoToolchain> {
         &isolated_cargo,
         &isolated_rustc,
         &target_dir,
+        &gitconfig_path,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bootstrap_isolated_toolchain(
     rust_root: &Path,
     rustup_home: &Path,
@@ -279,6 +399,7 @@ async fn bootstrap_isolated_toolchain(
     isolated_cargo: &Path,
     isolated_rustc: &Path,
     target_dir: &Path,
+    gitconfig_path: &Path,
 ) -> Result<CargoToolchain> {
     std::fs::create_dir_all(rust_root)?;
     std::fs::create_dir_all(rustup_home)?;
@@ -394,6 +515,7 @@ async fn bootstrap_isolated_toolchain(
         rustup_home: Some(rustup_home.to_path_buf()),
         cargo_home: Some(cargo_home.to_path_buf()),
         target_dir: target_dir.to_path_buf(),
+        gitconfig_path: gitconfig_path.to_path_buf(),
     })
 }
 
@@ -404,6 +526,20 @@ fn is_hex_oid(rev: &str) -> bool {
 
 /// Clone a Git repository into `<dest_dir>` using pure-Rust `gix`.
 pub async fn clone_repo_with_gix(url: &str, rev: Option<&str>, dest_dir: &Path) -> Result<()> {
+    clone_repo_with_gix_with_progress(url, rev, dest_dir, None).await
+}
+
+/// Clone a Git repository into `<dest_dir>` using pure-Rust `gix`, streaming stage updates.
+///
+/// Non-SSH URLs (`https://`, `http://`, `git://`, `file://`) are cloned in isolated config mode
+/// with credentials disabled so user `~/.gitconfig` rules (e.g. `insteadOf` or `credential.helper`)
+/// never trigger interactive OAuth/browser prompts.
+pub async fn clone_repo_with_gix_with_progress(
+    url: &str,
+    rev: Option<&str>,
+    dest_dir: &Path,
+    progress: Option<&ProgressSender>,
+) -> Result<()> {
     let clean_url = url
         .trim()
         .strip_prefix("git+")
@@ -414,8 +550,21 @@ pub async fn clone_repo_with_gix(url: &str, rev: Option<&str>, dest_dir: &Path) 
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let dest = dest_dir.to_path_buf();
+    let progress_tx = progress.cloned();
 
     tokio::task::spawn_blocking(move || -> Result<()> {
+        let rev_hint = rev_owned
+            .as_deref()
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        emit_progress(
+            progress_tx.as_ref(),
+            BuildStage::Cloning {
+                url: clean_url.clone(),
+            },
+            format!("Клонирую Git-репозиторий {clean_url}{rev_hint}…"),
+        );
+
         if dest.exists() {
             std::fs::remove_dir_all(&dest)?;
         }
@@ -424,11 +573,27 @@ pub async fn clone_repo_with_gix(url: &str, rev: Option<&str>, dest_dir: &Path) 
         }
 
         let interrupt = AtomicBool::new(false);
-        let mut prepare =
-            gix::prepare_clone(clean_url.as_str(), &dest).map_err(|e| CoreError::Plugin {
-                module_id: "rust-builder".into(),
-                message: format!("ошибка подготовки git-клонирования '{clean_url}': {e}"),
-            })?;
+        let mut prepare = if is_ssh_git_url(&clean_url) {
+            gix::prepare_clone(clean_url.as_str(), &dest)
+        } else {
+            gix::clone::PrepareFetch::new(
+                clean_url.as_str(),
+                &dest,
+                gix::create::Kind::WithWorktree,
+                Default::default(),
+                gix::open::Options::isolated(),
+            )
+            .map(|prep| {
+                prep.configure_connection(|conn| {
+                    conn.set_credentials(|_| Ok(None));
+                    Ok(())
+                })
+            })
+        }
+        .map_err(|e| CoreError::Plugin {
+            module_id: "rust-builder".into(),
+            message: format!("ошибка подготовки git-клонирования '{clean_url}': {e}"),
+        })?;
 
         if let Some(ref r) = rev_owned {
             if is_hex_oid(r) {
@@ -505,8 +670,30 @@ pub async fn build_wasm_from_dir(
     subdir: Option<&str>,
     package_name: Option<&str>,
 ) -> Result<BuiltWasmPlugin> {
-    let _guard = build_mutex().lock().await;
-    let toolchain = ensure_cargo_toolchain(data_dir).await?;
+    build_wasm_from_dir_with_progress(data_dir, repo_root, subdir, package_name, None).await
+}
+
+/// Inspect a local Cargo directory via `cargo_metadata` and compile its `cdylib` crate
+/// into a `wasm32-wasip2` release component, streaming build stage progress updates.
+pub async fn build_wasm_from_dir_with_progress(
+    data_dir: &Path,
+    repo_root: &Path,
+    subdir: Option<&str>,
+    package_name: Option<&str>,
+    progress: Option<&ProgressSender>,
+) -> Result<BuiltWasmPlugin> {
+    let _guard = match build_mutex().try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            emit_progress(
+                progress,
+                BuildStage::CheckingToolchain,
+                "Ожидание завершения другой сборки…",
+            );
+            build_mutex().lock().await
+        }
+    };
+    let toolchain = ensure_cargo_toolchain_with_progress(data_dir, progress).await?;
     let crate_dir = safe_subdir(repo_root, subdir)?;
     let manifest_path = crate_dir.join("Cargo.toml");
     if !manifest_path.is_file() {
@@ -520,19 +707,21 @@ pub async fn build_wasm_from_dir(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let progress_tx = progress.cloned();
 
     tokio::task::spawn_blocking(move || -> Result<BuiltWasmPlugin> {
+        emit_progress(
+            progress_tx.as_ref(),
+            BuildStage::InspectingManifest,
+            "Анализирую Cargo.toml и таргеты…",
+        );
+
         let mut meta_cmd = MetadataCommand::new();
         meta_cmd
             .cargo_path(&toolchain.cargo_exe)
             .manifest_path(&manifest_path)
             .no_deps();
-        if let Some(rh) = &toolchain.rustup_home {
-            meta_cmd.env("RUSTUP_HOME", rh);
-        }
-        if let Some(ch) = &toolchain.cargo_home {
-            meta_cmd.env("CARGO_HOME", ch);
-        }
+        toolchain.apply_metadata_env(&mut meta_cmd);
         let metadata = meta_cmd.exec().map_err(|e| CoreError::Plugin {
             module_id: "rust-builder".into(),
             message: format!("cargo metadata failed for '{}': {e}", manifest_path.display()),
@@ -593,56 +782,136 @@ pub async fn build_wasm_from_dir(
         let pkg_name = target_pkg.name.to_string();
         let pkg_version = target_pkg.version.to_string();
 
+        emit_progress(
+            progress_tx.as_ref(),
+            BuildStage::Building {
+                crate_name: None,
+                compiled: 0,
+            },
+            format!("Запускаю cargo build ({pkg_name} v{pkg_version}, {WASM_TARGET_TRIPLE})…"),
+        );
+
         let mut build_cmd = Command::new(&toolchain.cargo_exe);
         toolchain.apply_env(&mut build_cmd, true);
-        build_cmd.args([
-            "build",
-            "--manifest-path",
-            target_pkg.manifest_path.as_str(),
-            "--target",
-            WASM_TARGET_TRIPLE,
-            "--release",
-            "--message-format=json",
-        ]);
-        let output = build_cmd.output()?;
+        build_cmd
+            .args([
+                "build",
+                "--manifest-path",
+                target_pkg.manifest_path.as_str(),
+                "--target",
+                WASM_TARGET_TRIPLE,
+                "--release",
+                "--message-format=json",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-        let mut wasm_path: Option<PathBuf> = None;
-        let mut errors: Vec<String> = Vec::new();
-        for msg in Message::parse_stream(output.stdout.as_slice()) {
-            let Ok(msg) = msg else { continue };
-            match msg {
-                Message::CompilerArtifact(art) => {
-                    if art.package_id == target_pkg.id
-                        && (art.target.is_cdylib() || art.target.crate_types.contains(&CrateType::CDyLib))
-                        && let Some(found) = art
-                            .filenames
-                            .iter()
-                            .find(|f| f.as_str().to_ascii_lowercase().ends_with(".wasm"))
-                    {
-                        wasm_path = Some(found.as_std_path().to_path_buf());
+        let mut child = build_cmd.spawn()?;
+        let stdout = child.stdout.take().expect("piped cargo stdout");
+        let stderr = child.stderr.take().expect("piped cargo stderr");
+        let compiled_counter = AtomicUsize::new(0);
+        let target_pkg_id = target_pkg.id.clone();
+
+        let (wasm_path, errors, stderr_tail) = std::thread::scope(|scope| {
+            let compiled_ref = &compiled_counter;
+            let progress_ref = progress_tx.as_ref();
+            let stderr_handle = scope.spawn(move || {
+                let mut tail: VecDeque<String> = VecDeque::with_capacity(24);
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        if tail.len() >= 24 {
+                            tail.pop_front();
+                        }
+                        tail.push_back(trimmed.to_string());
+
+                        if trimmed.starts_with("Updating ")
+                            || trimmed.starts_with("Fetching ")
+                            || trimmed.starts_with("Downloading ")
+                            || trimmed.starts_with("Downloaded ")
+                            || trimmed.starts_with("Locking ")
+                            || trimmed.starts_with("Blocking ")
+                        {
+                            let compiled = compiled_ref.load(Ordering::Relaxed);
+                            emit_progress(
+                                progress_ref,
+                                BuildStage::Building {
+                                    crate_name: None,
+                                    compiled,
+                                },
+                                trimmed.to_string(),
+                            );
+                        }
                     }
+                    line.clear();
                 }
-                Message::CompilerMessage(cmsg) => {
-                    if matches!(cmsg.message.level, DiagnosticLevel::Error | DiagnosticLevel::Ice) {
-                        errors.push(cmsg.message.message);
+                tail.into_iter().collect::<Vec<_>>()
+            });
+
+            let mut wasm_path: Option<PathBuf> = None;
+            let mut errors: Vec<String> = Vec::new();
+            for msg in Message::parse_stream(BufReader::new(stdout)) {
+                let Ok(msg) = msg else { continue };
+                match msg {
+                    Message::CompilerArtifact(art) => {
+                        let compiled = compiled_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                        let crate_name = art.target.name.clone();
+                        emit_progress(
+                            progress_ref,
+                            BuildStage::Building {
+                                crate_name: Some(crate_name.clone()),
+                                compiled,
+                            },
+                            format!("Компиляция крейта {crate_name} ({compiled})…"),
+                        );
+                        if art.package_id == target_pkg_id
+                            && (art.target.is_cdylib()
+                                || art.target.crate_types.contains(&CrateType::CDyLib))
+                            && let Some(found) = art
+                                .filenames
+                                .iter()
+                                .find(|f| f.as_str().to_ascii_lowercase().ends_with(".wasm"))
+                        {
+                            wasm_path = Some(found.as_std_path().to_path_buf());
+                        }
                     }
+                    Message::CompilerMessage(cmsg) => {
+                        if matches!(
+                            cmsg.message.level,
+                            DiagnosticLevel::Error | DiagnosticLevel::Ice
+                        ) {
+                            errors.push(cmsg.message.message);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail = stderr_handle.join().unwrap_or_default();
+            (wasm_path, errors, tail)
+        });
+
+        let status = child.wait()?;
+        if !status.success() {
             let detail = if !errors.is_empty() {
                 errors.into_iter().take(4).collect::<Vec<_>>().join("\n")
             } else {
-                stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+                let tail_start = stderr_tail.len().saturating_sub(6);
+                stderr_tail[tail_start..].join("\n")
             };
             return Err(CoreError::Plugin {
                 module_id: pkg_name,
                 message: format!("ошибка сборки wasm32-wasip2: {detail}"),
             });
         }
+
+        emit_progress(
+            progress_tx.as_ref(),
+            BuildStage::Finalizing,
+            format!("Проверяю собранный WASM-артефакт {pkg_name}…"),
+        );
 
         let built_path = wasm_path.ok_or_else(|| CoreError::Plugin {
             module_id: pkg_name.clone(),
@@ -684,13 +953,33 @@ pub async fn clone_and_build_wasm(
     subdir: Option<&str>,
     package_name: Option<&str>,
 ) -> Result<BuiltWasmPlugin> {
+    clone_and_build_wasm_with_progress(data_dir, source, rev, subdir, package_name, None).await
+}
+
+/// Clone (if `source` is a Git URL) or open (if `source` is a local path) and build a `wasm32-wasip2` plugin,
+/// streaming step-by-step progress events into `progress`.
+pub async fn clone_and_build_wasm_with_progress(
+    data_dir: &Path,
+    source: &str,
+    rev: Option<&str>,
+    subdir: Option<&str>,
+    package_name: Option<&str>,
+    progress: Option<&ProgressSender>,
+) -> Result<BuiltWasmPlugin> {
     let trimmed = source.trim();
     let local_candidate = Path::new(trimmed);
     if !looks_like_git_url(trimmed)
         && !looks_like_git_repo_page(trimmed)
         && local_candidate.exists()
     {
-        return build_wasm_from_dir(data_dir, local_candidate, subdir, package_name).await;
+        return build_wasm_from_dir_with_progress(
+            data_dir,
+            local_candidate,
+            subdir,
+            package_name,
+            progress,
+        )
+        .await;
     }
 
     let parsed = parse_git_source_url(trimmed);
@@ -719,12 +1008,19 @@ pub async fn clone_and_build_wasm(
         .collect();
     let checkout_dir = data_dir.join("rust").join("src").join(key);
 
-    clone_repo_with_gix(&parsed.url, effective_rev.as_deref(), &checkout_dir).await?;
-    build_wasm_from_dir(
+    clone_repo_with_gix_with_progress(
+        &parsed.url,
+        effective_rev.as_deref(),
+        &checkout_dir,
+        progress,
+    )
+    .await?;
+    build_wasm_from_dir_with_progress(
         data_dir,
         &checkout_dir,
         effective_subdir.as_deref(),
         package_name,
+        progress,
     )
     .await
 }
@@ -818,15 +1114,61 @@ mod tests {
         run_git(&["commit", "--no-gpg-sign", "-m", "initial"]);
 
         let git_url = to_file_url(&origin_dir);
-        let built = clone_and_build_wasm(
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let built = clone_and_build_wasm_with_progress(
             &data_dir,
             &git_url,
             Some("main"),
             Some("plugins/hello"),
             None,
+            Some(&tx),
         )
         .await
         .unwrap();
+        drop(tx);
+
+        let mut stages = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            stages.push(ev.stage);
+        }
+        assert!(
+            stages
+                .iter()
+                .any(|s| matches!(s, BuildStage::Cloning { .. }))
+        );
+        assert!(stages.contains(&BuildStage::CheckingToolchain));
+        assert!(stages.contains(&BuildStage::InspectingManifest));
+        assert!(
+            stages
+                .iter()
+                .any(|s| matches!(s, BuildStage::Building { .. }))
+        );
+        assert!(stages.contains(&BuildStage::Finalizing));
+
+        let gitconfig_path = data_dir.join("rust").join("gitconfig");
+        assert!(gitconfig_path.is_file());
+        let cfg_text = std::fs::read_to_string(&gitconfig_path).unwrap();
+        assert!(cfg_text.contains("[credential]\n\thelper ="));
+
+        let mut check_cmd = Command::new("cargo");
+        let toolchain = ensure_cargo_toolchain(&data_dir).await.unwrap();
+        let pairs = toolchain.git_env_pairs();
+        assert!(
+            pairs
+                .iter()
+                .any(|(k, v)| *k == "GIT_TERMINAL_PROMPT" && v == "0")
+        );
+        assert!(
+            pairs
+                .iter()
+                .any(|(k, v)| *k == "GCM_INTERACTIVE" && v == "never")
+        );
+        assert!(
+            pairs
+                .iter()
+                .any(|(k, v)| *k == "GIT_CONFIG_GLOBAL" && Path::new(v) == gitconfig_path)
+        );
+        toolchain.apply_env(&mut check_cmd, true);
 
         assert_eq!(built.package_name, "git_hello_mod");
         assert_eq!(built.version, "0.1.0");
