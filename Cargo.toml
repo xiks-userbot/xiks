@@ -10,6 +10,8 @@ members = [
 ]
 exclude = [
     "examples/example-notes",
+    "data",
+    "plugins",
 ]
 
 [workspace.package]

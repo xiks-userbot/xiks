@@ -662,6 +662,90 @@ fn safe_subdir(base: &Path, subdir: Option<&str>) -> Result<PathBuf> {
     Ok(joined)
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_workspace_boundary_error(msg: &str) -> bool {
+    msg.contains("believes it's in a workspace")
+}
+
+fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" || name == "target" {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let ftype = entry.file_type()?;
+        if ftype.is_dir() {
+            copy_dir_filtered(&src_path, &dst_path)?;
+        } else if ftype.is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        } else if src_path.is_dir() {
+            copy_dir_filtered(&src_path, &dst_path)?;
+        } else if src_path.is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn isolate_crate_in_temp(
+    repo_root: &Path,
+    crate_dir: &Path,
+) -> Result<(TempDirGuard, PathBuf, PathBuf)> {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let canon_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canon_crate = std::fs::canonicalize(crate_dir).unwrap_or_else(|_| crate_dir.to_path_buf());
+    let rel_crate = canon_crate
+        .strip_prefix(&canon_root)
+        .unwrap_or(Path::new(""));
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_root = std::env::temp_dir().join(format!(
+        "xiks_ws_iso_{}_{}_{}",
+        std::process::id(),
+        nanos,
+        seq
+    ));
+    let guard = TempDirGuard(staging_root.clone());
+    copy_dir_filtered(&canon_root, &staging_root)?;
+
+    let staged_crate = if rel_crate.as_os_str().is_empty() {
+        staging_root
+    } else {
+        staging_root.join(rel_crate)
+    };
+    let staged_manifest = staged_crate.join("Cargo.toml");
+    let raw = std::fs::read_to_string(&staged_manifest)?;
+    let has_ws = raw.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "[workspace]" || trimmed.starts_with("[workspace.")
+    });
+    if !has_ws {
+        let mut updated = raw;
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str("\n[workspace]\n");
+        std::fs::write(&staged_manifest, updated)?;
+    }
+
+    Ok((guard, staged_crate, staged_manifest))
+}
+
 /// Inspect a local Cargo directory via `cargo_metadata` and compile its `cdylib` crate
 /// into a `wasm32-wasip2` release component.
 pub async fn build_wasm_from_dir(
@@ -694,7 +778,8 @@ pub async fn build_wasm_from_dir_with_progress(
         }
     };
     let toolchain = ensure_cargo_toolchain_with_progress(data_dir, progress).await?;
-    let crate_dir = safe_subdir(repo_root, subdir)?;
+    let repo_root_owned = repo_root.to_path_buf();
+    let crate_dir = safe_subdir(&repo_root_owned, subdir)?;
     let manifest_path = crate_dir.join("Cargo.toml");
     if !manifest_path.is_file() {
         return Err(CoreError::Plugin {
@@ -716,18 +801,45 @@ pub async fn build_wasm_from_dir_with_progress(
             "Анализирую Cargo.toml и таргеты…",
         );
 
-        let mut meta_cmd = MetadataCommand::new();
-        meta_cmd
-            .cargo_path(&toolchain.cargo_exe)
-            .manifest_path(&manifest_path)
-            .no_deps();
-        toolchain.apply_metadata_env(&mut meta_cmd);
-        let metadata = meta_cmd.exec().map_err(|e| CoreError::Plugin {
-            module_id: "rust-builder".into(),
-            message: format!("cargo metadata failed for '{}': {e}", manifest_path.display()),
-        })?;
+        let run_meta = |manifest: &Path| {
+            let mut meta_cmd = MetadataCommand::new();
+            meta_cmd
+                .cargo_path(&toolchain.cargo_exe)
+                .manifest_path(manifest)
+                .no_deps();
+            toolchain.apply_metadata_env(&mut meta_cmd);
+            meta_cmd.exec()
+        };
 
-        let canon_dir = std::fs::canonicalize(&crate_dir).unwrap_or_else(|_| crate_dir.clone());
+        let mut _staging_guard: Option<TempDirGuard> = None;
+        let (metadata, effective_crate_dir) = match run_meta(&manifest_path) {
+            Ok(meta) => (meta, crate_dir.clone()),
+            Err(first_err) if is_workspace_boundary_error(&first_err.to_string()) => {
+                let (guard, staged_crate, staged_manifest) =
+                    isolate_crate_in_temp(&repo_root_owned, &crate_dir)?;
+                _staging_guard = Some(guard);
+                let meta = run_meta(&staged_manifest).map_err(|e| CoreError::Plugin {
+                    module_id: "rust-builder".into(),
+                    message: format!(
+                        "cargo metadata failed for isolated '{}': {e}",
+                        staged_manifest.display()
+                    ),
+                })?;
+                (meta, staged_crate)
+            }
+            Err(err) => {
+                return Err(CoreError::Plugin {
+                    module_id: "rust-builder".into(),
+                    message: format!(
+                        "cargo metadata failed for '{}': {err}",
+                        manifest_path.display()
+                    ),
+                });
+            }
+        };
+
+        let canon_dir =
+            std::fs::canonicalize(&effective_crate_dir).unwrap_or(effective_crate_dir);
         let has_cdylib = |pkg: &cargo_metadata::Package| {
             pkg.targets.iter().any(|t| {
                 t.is_cdylib()
@@ -1174,6 +1286,57 @@ mod tests {
         assert_eq!(built.version, "0.1.0");
         assert_eq!(built.suggested_file_name, "git_hello_mod.wasm");
         assert!(is_wasm_magic(&built.bytes));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn builds_crate_trapped_inside_unrelated_parent_workspace() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("xiks_parent_ws_trap_{uniq}"));
+        let ws_root = base.join("outer_workspace");
+        let member_dir = ws_root.join("crates/existing");
+        let trapped_data = ws_root.join("runtime_data");
+        let trapped_plugin = trapped_data.join("rust/src/trapped_hash");
+
+        std::fs::create_dir_all(member_dir.join("src")).unwrap();
+        std::fs::create_dir_all(trapped_plugin.join("src")).unwrap();
+
+        std::fs::write(
+            ws_root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/existing\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            member_dir.join("Cargo.toml"),
+            "[package]\nname = \"existing\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(member_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let original_manifest = "[package]\nname = \"trapped_mod\"\nversion = \"0.2.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n";
+        std::fs::write(trapped_plugin.join("Cargo.toml"), original_manifest).unwrap();
+        std::fs::write(
+            trapped_plugin.join("src/lib.rs"),
+            "#[unsafe(no_mangle)]\npub extern \"C\" fn trapped_ok() -> i32 { 9 }\n",
+        )
+        .unwrap();
+
+        let built = build_wasm_from_dir(&trapped_data, &trapped_plugin, None, None)
+            .await
+            .unwrap();
+        assert_eq!(built.package_name, "trapped_mod");
+        assert_eq!(built.version, "0.2.0");
+        assert_eq!(built.suggested_file_name, "trapped_mod.wasm");
+        assert!(is_wasm_magic(&built.bytes));
+        // Original plugin manifest must remain untouched when isolating in temp.
+        assert_eq!(
+            std::fs::read_to_string(trapped_plugin.join("Cargo.toml")).unwrap(),
+            original_manifest
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
